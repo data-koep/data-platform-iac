@@ -4,6 +4,7 @@
     name: docker
     state: restarted
     enabled: true
+  when: not ansible_check_mode or (vm_base_docker_bin.stat.exists | default(false))
 
 - name: Reload ssh
   ansible.builtin.systemd_service:
@@ -15,3 +16,4 @@
     name: fail2ban
     state: restarted
     enabled: true
+  when: not ansible_check_mode or (vm_base_fail2ban_bin.stat.exists | default(false))
