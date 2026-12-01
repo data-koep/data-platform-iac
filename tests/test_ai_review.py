@@ -1,0 +1,196 @@
+"""Unit- & Negativtests für ai_review.py, pr_link.py und Commit-gebundene Risk-Gate-Reviews."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+import ai_review as ar
+import pr_link as pl
+import risk_gate as rg
+
+# ---------------- risk_gate: Commit-gebundener AI-Review-Kommentar ---------------- #
+
+
+def test_risk_gate_accepts_current_sha_review_comment_and_rejects_stale_sha() -> None:
+    head_sha = "f97bfbaae51234567890abcdef1234567890abcd"
+    old_sha = "1111111111111111111111111111111111111111"
+    fresh_comment = f"{ar.review_marker(head_sha)}\n### Review OK"
+    stale_comment = f"{ar.review_marker(old_sha)}\n### Alter Review"
+
+    # Negativtest: veralteter Commit-SHA darf bei leerem PR-Body NICHT genügen
+    stale_res = rg.evaluate_pr(
+        [".github/workflows/ci.yml"],
+        pr_body="",
+        labels=["verified:critical"],
+        head_sha=head_sha,
+        review_comments=stale_comment,
+    )
+    assert stale_res.passed is False
+
+    # Negativtest: aktueller Review-Kommentar OHNE menschliches Label muss weiterhin blockieren
+    no_label_res = rg.evaluate_pr(
+        [".github/workflows/ci.yml"],
+        pr_body="",
+        labels=[],
+        head_sha=head_sha,
+        review_comments=fresh_comment,
+    )
+    assert no_label_res.passed is False
+
+    # Positivtest: aktueller Review-Kommentar + menschliches Label -> PASS ohne manuelles Copy-Paste
+    ok_res = rg.evaluate_pr(
+        [".github/workflows/ci.yml"],
+        pr_body="",
+        labels=["verified:critical"],
+        head_sha=head_sha,
+        review_comments=fresh_comment,
+    )
+    assert ok_res.passed is True
+
+
+# ---------------- ai_review.py ---------------- #
+
+
+def test_ai_review_skips_low_and_standard_without_api_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "comment.md"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    rc = ar.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-sha",
+            "abcdef123456",
+            "--output-file",
+            str(out_file),
+            "--files",
+            "docs/learning-log.md",
+        ]
+    )
+    assert rc == 0
+    assert not out_file.exists()
+
+
+def test_ai_review_writes_setup_hint_when_api_key_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "comment.md"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    rc = ar.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-sha",
+            "abcdef123456",
+            "--output-file",
+            str(out_file),
+            "--files",
+            ".github/workflows/ci.yml",
+        ]
+    )
+    assert rc == 0
+    content = out_file.read_text(encoding="utf-8")
+    assert "GEMINI_API_KEY" in content
+    assert "verified:critical" in content
+    # Setup-Hinweis darf NICHT den Commit-gebundenen SHA-Marker tragen!
+    assert not rg.has_current_ai_review(content, "abcdef123456")
+
+
+def test_ai_review_generates_commit_bound_comment_with_mocked_gemini(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "comment.md"
+    head_sha = "abcdef1234567890"
+    monkeypatch.setenv("GEMINI_API_KEY", "test_dummy_key_not_a_secret")
+    monkeypatch.setenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr(ar, "collect_filtered_diff", lambda _base: ("+print('ok')", False))
+
+    captured: dict[str, Any] = {}
+
+    def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 90) -> str:
+        captured["model"] = model
+        captured["prompt"] = user_prompt
+        return "## Standards\nOK\n\n## Spec & Scope\nOK\n\n## Verdict\nCritical/High Findings: 0"
+
+    monkeypatch.setattr(ar, "call_gemini_api", fake_call)
+
+    rc = ar.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-sha",
+            head_sha,
+            "--pr-title",
+            "feat: test pr",
+            "--output-file",
+            str(out_file),
+            "--files",
+            "dbt/models/fct_akten.sql",
+        ]
+    )
+    assert rc == 0
+    assert captured["model"] == "gemini-4-hydrogen"
+    assert "UNTRUSTED DATA" in captured["prompt"]
+    body = out_file.read_text(encoding="utf-8")
+    assert rg.has_current_ai_review(body, head_sha)
+    assert "verified:high" in body
+
+
+def test_extract_gemini_text_valid_and_invalid() -> None:
+    valid = {"candidates": [{"content": {"parts": [{"text": "Teil 1"}, {"text": "Teil 2"}]}}]}
+    assert ar.extract_gemini_text(valid) == "Teil 1\n\nTeil 2"
+
+    with pytest.raises(ValueError, match="candidates"):
+        ar.extract_gemini_text({})
+
+    with pytest.raises(ValueError, match="parts"):
+        ar.extract_gemini_text({"candidates": [{"content": {"parts": []}}]})
+
+
+# ---------------- pr_link.py ---------------- #
+
+
+def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
+    assert (
+        pl.parse_github_repo("git@github.com:data-koep/data-platform-iac.git")
+        == "data-koep/data-platform-iac"
+    )
+    assert (
+        pl.parse_github_repo("https://github.com/data-koep/data-platform-iac.git")
+        == "data-koep/data-platform-iac"
+    )
+    with pytest.raises(ValueError, match="GitHub-Repo"):
+        pl.parse_github_repo("https://example.com/local/repo")
+
+    body = pl.build_pr_body(
+        issue="1",
+        mode="KI-Entwurf",
+        summary="Workflow-Split & AI-Reviewer",
+        risk_level="CRITICAL",
+        verification="uv run pytest -> 85 passed",
+    )
+    url = pl.build_compare_url(
+        repo="data-koep/data-platform-iac",
+        base_branch="main",
+        head_branch="feat/automate-ci-and-pr-review",
+        title="ci: split workflows and add AI reviewer",
+        body=body,
+    )
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query)
+    assert (
+        parsed.path == "/data-koep/data-platform-iac/compare/main...feat/automate-ci-and-pr-review"
+    )
+    assert params["expand"] == ["1"]
+    assert "Closes #1" in params["body"][0]
+    assert "uv run pytest -> 85 passed" in params["body"][0]

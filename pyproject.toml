@@ -25,15 +25,15 @@ include = ["pyproject.toml", "scripts/**/*.py", "tests/**/*.py", "scripts/hooks/
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["secret_patterns", "risk_gate"]
+known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link"]
 
 [tool.ruff.lint.per-file-ignores]
 # Pytest assertions und Hook-Subprocess-Aufrufe gegen lokale Repo-Skripte
 "tests/**/*.py" = ["S101", "S603", "S607"]
 # Lokaler Git-Hook ruft fest kodierte git/uv-Kommandos ohne Shell auf und parst gestagtes .drawio-XML
 "scripts/hooks/pre-commit" = ["S314", "S603", "S607"]
-# CI-Risk-Gate ruft fest kodiertes git diff ohne Shell auf
-"scripts/ci/risk_gate.py" = ["S603", "S607"]
+# CI-Skripte rufen fest kodierte git-Kommandos ohne Shell auf; Gemini-Endpunkt ist fest https://
+"scripts/ci/*.py" = ["S310", "S603", "S607"]
 
 [tool.ruff.format]
 quote-style = "double"
