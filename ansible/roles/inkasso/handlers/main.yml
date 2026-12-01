@@ -1,0 +1,14 @@
+---
+- name: Restart inkasso-pg
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - up
+      - -d
+      - --wait
+      - --force-recreate
+      - inkasso-pg
+    chdir: "{{ inkasso_stack_dir }}"
+  changed_when: true
+  when: not ansible_check_mode

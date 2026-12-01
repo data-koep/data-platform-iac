@@ -1,10 +1,12 @@
 ---
 # Regulaeres VM-103-Playbook (ADR 0001).
 # Strikt getrennt vom Proxmox-Day-0-Playbook (playbooks/00-proxmox-vm103.yml).
-- name: VM 103 (de-platform) Basis-Setup, Haertung, Docker und Tailscale
+- name: VM 103 (de-platform) Basis-Setup, Haertung, Docker, Tailscale und Inkasso-OLTP
   hosts: platform
   gather_facts: true
 
   roles:
     - role: vm_base
       tags: [vm-base]
+    - role: inkasso
+      tags: [inkasso]

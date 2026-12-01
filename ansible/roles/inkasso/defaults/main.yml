@@ -1,0 +1,22 @@
+---
+inkasso_stack_src: "{{ playbook_dir }}/../stacks/inkasso"
+inkasso_stack_dir: "{{ stacks_root }}/inkasso"
+inkasso_pgdata_dir: "{{ data_root }}/inkasso-pg"
+inkasso_container_name: inkasso-pg
+inkasso_pg_uid: "70"
+inkasso_pg_gid: "70"
+
+inkasso_db_name: inkasso
+inkasso_admin_user: inkasso_admin
+inkasso_app_user: inkasso_app
+inkasso_etl_ro_user: inkasso_etl_ro
+
+inkasso_admin_password: "{{ lookup('env', 'INKASSO_ADMIN_PASSWORD') | default('', true) }}"
+inkasso_app_password: "{{ lookup('env', 'INKASSO_APP_PASSWORD') | default('', true) }}"
+inkasso_etl_ro_password: "{{ lookup('env', 'INKASSO_ETL_RO_PASSWORD') | default('', true) }}"
+
+inkasso_sql_files:
+  - 01_inkasso_schema.sql
+  - 02_inkasso_indexes.sql
+  - 03_inkasso_roles.sql
+  - 04_post_bulk_finalize.sql

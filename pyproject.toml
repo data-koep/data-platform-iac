@@ -11,6 +11,7 @@ dev = [
   "ansible-lint>=25.1.0",
   "mypy>=1.15.0",
   "pip-audit>=2.9.0",
+  "psycopg[binary]>=3.2.0",
   "pytest>=8.3.0",
   "pyyaml>=6.0.2",
   "ruff>=0.11.0",
@@ -54,3 +55,6 @@ mypy_path = ["scripts/hooks", "scripts/ci"]
 testpaths = ["tests"]
 pythonpath = ["scripts/hooks", "scripts/ci"]
 addopts = "-ra --strict-markers"
+markers = [
+  "pg_integration: Echte PostgreSQL-18-Integrationstests (Schema, Constraints, Rollen, COPY)",
+]
