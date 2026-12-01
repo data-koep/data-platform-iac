@@ -21,11 +21,20 @@ _GITHUB_REMOTE_RE = re.compile(
 )
 
 
+_LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
+
+
 def parse_github_repo(remote_url: str) -> str:
     match = _GITHUB_REMOTE_RE.search(remote_url.strip())
     if not match:
         raise ValueError(f"Konnte kein GitHub-Repo aus Remote-URL erkennen: {remote_url}")
     return match.group(1)
+
+
+def learning_logs_updated(changed_files: Sequence[str]) -> bool:
+    """Prüft deterministisch, ob sowohl learning-log.md als auch harness-log.csv im Diff liegen."""
+    normalized = {rg.normalize_path(p) for p in changed_files}
+    return _LEARNING_LOG_FILES.issubset(normalized)
 
 
 def build_pr_body(
@@ -35,8 +44,16 @@ def build_pr_body(
     summary: str,
     risk_level: rg.RiskLevel,
     verification: str,
+    learning_logged: bool = False,
 ) -> str:
     issue_line = f"Closes #{issue}" if issue else "<!-- Closes #... -->"
+    log_box = (
+        "- [x] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` "
+        "(im Diff enthalten)\n"
+        if learning_logged
+        else "- [ ] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und "
+        "`docs/harness-log.csv` (noch nicht im Diff)\n"
+    )
     return (
         "## Zusammenfassung & Issue\n\n"
         f"- **Issue:** {issue_line}\n"
@@ -50,7 +67,7 @@ def build_pr_body(
         "## Checkliste\n\n"
         "- [x] PR bleibt kompakt und entspricht den Non-Goals des Issues\n"
         "- [x] Keine unbegründeten `# noqa`, `# type: ignore` oder `@pytest.mark.skip`\n"
-        "- [ ] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und `docs/harness-log.csv`\n"
+        f"{log_box}"
     )
 
 
@@ -100,6 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary=args.summary,
         risk_level=risk_level,
         verification=args.verification,
+        learning_logged=learning_logs_updated(changed),
     )
     url = build_compare_url(
         repo=repo,

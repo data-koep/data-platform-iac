@@ -81,6 +81,8 @@ _NEXT_H2_RE = re.compile(r"(?m)^##\s+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
 _AI_REVIEW_MARKER_RE = re.compile(r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})\s*-->")
+_CLOSES_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#\d+\b")
+_LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
         "tbd",
@@ -103,6 +105,7 @@ class GateResult:
     required_label: str | None
     reasons: tuple[str, ...]
     matched_paths: dict[RiskLevel, tuple[str, ...]]
+    learning_log_note: str | None = None
 
 
 def normalize_path(raw_path: str) -> str:
@@ -209,6 +212,26 @@ def has_current_ai_review(comments_text: str, head_sha: str) -> bool:
     return False
 
 
+def learning_log_status(changed_paths: Sequence[str], pr_body: str) -> str | None:
+    """Erzeugt eine nicht-blockierende Status-Zeile zum Learning-/Harness-Log-Stand."""
+    normalized = {normalize_path(p) for p in changed_paths if p.strip()}
+    has_both = _LEARNING_LOG_FILES.issubset(normalized)
+    if has_both:
+        return (
+            "Learning- & Harness-Log im PR aktualisiert "
+            "(`docs/learning-log.md` + `docs/harness-log.csv`)."
+        )
+    body_without_comments = _HTML_COMMENT_RE.sub("", pr_body)
+    if _CLOSES_ISSUE_RE.search(body_without_comments):
+        missing = sorted(_LEARNING_LOG_FILES - normalized)
+        missing_str = ", ".join(f"`{p}`" for p in missing)
+        return (
+            f"Hinweis (Issue-Abschluss): {missing_str} noch nicht ergänzt "
+            "(optional, nicht blockierend)."
+        )
+    return None
+
+
 def evaluate_pr(
     changed_paths: Sequence[str],
     pr_body: str,
@@ -220,6 +243,7 @@ def evaluate_pr(
     """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz/Review und Labels."""
     risk_level, matched = classify_paths(changed_paths)
     label_set = {lbl.strip().lower() for lbl in labels if lbl.strip()}
+    log_note = learning_log_status(changed_paths, pr_body)
 
     if risk_level in {"LOW", "STANDARD"}:
         return GateResult(
@@ -228,6 +252,7 @@ def evaluate_pr(
             required_label=None,
             reasons=(f"Risikoklasse {risk_level}: deterministische CI-Checks genügen.",),
             matched_paths=matched,
+            learning_log_note=log_note,
         )
 
     reasons: list[str] = []
@@ -267,6 +292,7 @@ def evaluate_pr(
         required_label=required_label,
         reasons=tuple(reasons),
         matched_paths=matched,
+        learning_log_note=log_note,
     )
 
 
@@ -296,6 +322,8 @@ def format_summary(result: GateResult) -> str:
     lines.append("")
     for reason in result.reasons:
         lines.append(f"- {reason}")
+    if result.learning_log_note:
+        lines.append(f"- **Learning-Log:** {result.learning_log_note}")
     return "\n".join(lines) + "\n"
 
 

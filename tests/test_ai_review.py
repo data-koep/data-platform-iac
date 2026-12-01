@@ -194,6 +194,37 @@ def test_ai_review_retries_on_503_and_falls_back_to_next_model(
     assert sleeps == [1.0, 2.0]
 
 
+def test_ai_review_skips_immediately_on_429_without_sleeping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def quota_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
+        calls.append(model)
+        if model == "gemini-4-argon":
+            raise HTTPError(
+                url="https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon",
+                code=429,
+                msg="Too Many Requests",
+                hdrs=Message(),
+                fp=BytesIO(b'{"error":{"message":"quota exceeded"}}'),
+            )
+        return "## Standards\nOK"
+
+    monkeypatch.setattr(ar, "call_gemini_api", quota_call)
+    used_model, _ = ar.call_gemini_with_fallback(
+        api_key="test_dummy_key",
+        models=["gemini-4-argon", "gemini-3.6-flash"],
+        user_prompt="prompt",
+        retry_delays=(2.0,),
+        sleep_fn=sleeps.append,
+    )
+    assert used_model == "gemini-3.6-flash"
+    assert calls == ["gemini-4-argon", "gemini-3.6-flash"]
+    assert sleeps == []
+
+
 def test_extract_gemini_text_valid_and_invalid() -> None:
     valid = {"candidates": [{"content": {"parts": [{"text": "Teil 1"}, {"text": "Teil 2"}]}}]}
     assert ar.extract_gemini_text(valid) == "Teil 1\n\nTeil 2"
@@ -246,3 +277,30 @@ def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
     assert params["expand"] == ["1"]
     assert "Closes #1" in params["body"][0]
     assert "uv run pytest -> 85 passed" in params["body"][0]
+    assert "- [ ] Bei Issue-Abschluss:" in params["body"][0]
+
+
+def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
+    assert pl.learning_logs_updated(["docs/learning-log.md", "docs/harness-log.csv"]) is True
+    assert pl.learning_logs_updated(["docs/learning-log.md"]) is False
+
+    checked_body = pl.build_pr_body(
+        issue="2",
+        mode="Pair",
+        summary="Test",
+        risk_level="LOW",
+        verification="pytest ok",
+        learning_logged=True,
+    )
+    assert "- [x] Bei Issue-Abschluss:" in checked_body
+
+    # Risk Gate zeigt Status-Hinweis, blockiert aber nicht bei fehlendem Log
+    res_missing = rg.evaluate_pr(["docs/adr/0001-x.md"], "Closes #2", [])
+    assert res_missing.passed is True
+    assert res_missing.learning_log_note is not None
+    assert "noch nicht ergänzt" in res_missing.learning_log_note
+
+    res_present = rg.evaluate_pr(["docs/learning-log.md", "docs/harness-log.csv"], "Closes #2", [])
+    assert res_present.passed is True
+    assert res_present.learning_log_note is not None
+    assert "aktualisiert" in res_present.learning_log_note
