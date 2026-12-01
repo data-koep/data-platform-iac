@@ -1,0 +1,245 @@
+---
+# Isoliertes Day-0-Playbook für Proxmox (ADR 0001, Risikoklasse: CRITICAL).
+# Strikt getrennt von ansible/site.yml:
+# 1. Stoppt VM 101 & VM 102 geordnet und setzt onboot=0 (Disks bleiben unangetastet).
+# 2. Provisioniert VM 103 (de-platform: 4 vCPU, 12 GiB RAM, 55 GiB Disk) aus Template 9000.
+- name: Proxmox Day-0 – Legacy-VMs parken und VM 103 provisionieren
+  hosts: proxmox
+  gather_facts: false
+
+  tasks:
+    - name: Status der Legacy-VMs (101, 102) abfragen
+      ansible.builtin.command:
+        argv:
+          - qm
+          - status
+          - "{{ item | string }}"
+      loop: "{{ legacy_vm_ids }}"
+      loop_control:
+        label: "VM {{ item }}"
+      register: _day0_legacy_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [legacy-stop]
+
+    - name: Konfiguration der Legacy-VMs (101, 102) abfragen
+      ansible.builtin.command:
+        argv:
+          - qm
+          - config
+          - "{{ item | string }}"
+      loop: "{{ legacy_vm_ids }}"
+      loop_control:
+        label: "VM {{ item }}"
+      register: _day0_legacy_config
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [legacy-stop]
+
+    - name: Autostart (onboot=0) fuer Legacy-VMs deaktivieren (Disks unangetastet)
+      ansible.builtin.command:
+        argv:
+          - qm
+          - set
+          - "{{ item.item | string }}"
+          - --onboot
+          - "0"
+      loop: "{{ _day0_legacy_config.results }}"
+      loop_control:
+        label: "VM {{ item.item }} -> onboot=0"
+      when:
+        - item.rc == 0
+        - not (item.stdout is regex('(?m)^onboot:\s*0$'))
+      changed_when: true
+      tags: [legacy-stop]
+
+    - name: Laufende Legacy-VMs geordnet herunterfahren (Disks unangetastet)
+      ansible.builtin.command:
+        argv:
+          - qm
+          - shutdown
+          - "{{ item.item | string }}"
+          - --timeout
+          - "120"
+      loop: "{{ _day0_legacy_status.results }}"
+      loop_control:
+        label: "VM {{ item.item }} -> shutdown"
+      when:
+        - item.rc == 0
+        - "'running' in item.stdout"
+      changed_when: true
+      tags: [legacy-stop]
+
+    - name: Cloud-Init-Template auf Proxmox pruefen | {{ template_vm_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - config
+          - "{{ template_vm_id | string }}"
+      register: _day0_template_config
+      changed_when: false
+      check_mode: false
+      tags: [vm103-provision]
+
+    - name: Sicherstellen dass Proxmox-Template gueltig ist | {{ template_vm_id }}
+      ansible.builtin.assert:
+        that:
+          - "_day0_template_config.stdout is regex('(?m)^template:\\s*1$')"
+        fail_msg: "Proxmox-Template {{ template_vm_id }} fehlt oder ist kein Template."
+      tags: [vm103-provision]
+
+    - name: SSH-Public-Key fuer VM-103-Cloud-Init auf Proxmox hinterlegen
+      ansible.builtin.copy:
+        src: "{{ ssh_pubkey_file }}"
+        dest: /root/de-platform-deploy.pub
+        owner: root
+        group: root
+        mode: "0600"
+      tags: [vm103-provision]
+
+    - name: Aktuellen VM-Status abfragen | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - status
+          - "{{ vm103_id | string }}"
+      register: _day0_vm103_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [vm103-provision]
+
+    - name: Aktuelle VM-Konfiguration abfragen | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - config
+          - "{{ vm103_id | string }}"
+      register: _day0_vm103_config
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [vm103-provision]
+
+    - name: Full-Clone aus Proxmox-Template erzeugen | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - clone
+          - "{{ template_vm_id | string }}"
+          - "{{ vm103_id | string }}"
+          - --name
+          - "{{ vm103_name }}"
+          - --full
+          - "1"
+          - --storage
+          - "{{ proxmox_node_storage }}"
+      when: _day0_vm103_status.rc != 0
+      changed_when: true
+      tags: [vm103-provision]
+
+    - name: Hardware-, Netzwerk- und Cloud-Init-Parameter setzen | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - set
+          - "{{ vm103_id | string }}"
+          - --cores
+          - "{{ vm103_cores | string }}"
+          - --cpu
+          - host
+          - --memory
+          - "{{ vm103_memory | string }}"
+          - --ciuser
+          - "{{ target_user }}"
+          - --sshkeys
+          - /root/de-platform-deploy.pub
+          - --ipconfig0
+          - "ip={{ vm103_cidr }},gw={{ gateway_ip }}"
+          - --nameserver
+          - "{{ nameserver_ip }}"
+          - --ciupgrade
+          - "1"
+          - --onboot
+          - "1"
+      when: _day0_vm103_status.rc != 0
+      changed_when: true
+      tags: [vm103-provision]
+
+    - name: Systemdisk scsi0 auf Zielgroesse vergroessern | {{ vm103_disk }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - resize
+          - "{{ vm103_id | string }}"
+          - scsi0
+          - "{{ vm103_disk }}"
+      when: >-
+        _day0_vm103_status.rc != 0
+        or ('size=' ~ vm103_disk) not in (_day0_vm103_config.stdout | default(''))
+      changed_when: true
+      tags: [vm103-provision]
+
+    - name: Ziel-VM starten falls gestoppt | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - start
+          - "{{ vm103_id | string }}"
+      when: >-
+        _day0_vm103_status.rc != 0
+        or 'running' not in (_day0_vm103_status.stdout | default(''))
+      changed_when: true
+      tags: [vm103-provision]
+
+    - name: Endzustand der Ziel-VM auf Proxmox verifizieren | {{ vm103_id }}
+      ansible.builtin.command:
+        argv:
+          - qm
+          - config
+          - "{{ vm103_id | string }}"
+      register: _day0_vm103_config_post
+      changed_when: false
+      when: not ansible_check_mode
+      tags: [vm103-provision]
+
+    - name: Ziel-Hardwarebudget deterministisch pruefen | {{ vm103_id }}
+      ansible.builtin.assert:
+        that:
+          - "_day0_vm103_config_post.stdout is regex('(?m)^cores:\\s*' ~ (vm103_cores | string) ~ '$')"
+          - "_day0_vm103_config_post.stdout is regex('(?m)^memory:\\s*' ~ (vm103_memory | string) ~ '$')"
+          - "('size=' ~ vm103_disk) in _day0_vm103_config_post.stdout"
+          - "_day0_vm103_config_post.stdout is regex('(?m)^onboot:\\s*1$')"
+        fail_msg: "VM {{ vm103_id }} weicht vom ADR-0001-Zielbudget ab (4 vCPU, 12288 MiB, 55G, onboot=1)."
+      when: not ansible_check_mode
+      tags: [vm103-provision]
+
+    - name: Auf SSH-Erreichbarkeit der Ziel-VM warten | {{ vm103_ip }}
+      ansible.builtin.wait_for:
+        host: "{{ vm103_ip }}"
+        port: 22
+        timeout: 300
+        search_regex: OpenSSH
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
+      tags: [vm103-provision]
+
+    - name: Auf Abschluss von cloud-init auf Ziel-VM warten | {{ vm103_name }}
+      ansible.builtin.command:
+        argv:
+          - cloud-init
+          - status
+          - --wait
+      delegate_to: "{{ vm103_name }}"
+      become: true
+      register: _day0_vm103_cloud_init
+      changed_when: false
+      failed_when: _day0_vm103_cloud_init.rc not in [0, 2]
+      retries: 12
+      delay: 10
+      until: _day0_vm103_cloud_init is not unreachable
+      when: not ansible_check_mode
+      tags: [vm103-provision]

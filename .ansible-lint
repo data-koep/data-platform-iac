@@ -1,0 +1,18 @@
+---
+profile: production
+
+exclude_paths:
+  - .git/
+  - .venv/
+  - .ansible/
+  - docs/
+  - scripts/
+  - tests/
+
+enable_list:
+  - empty-string-compare
+  - no-log-password
+  - no-same-owner
+
+warn_list:
+  - experimental

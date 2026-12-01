@@ -1,0 +1,4 @@
+---
+proxmox_snapshot_vm_id: "{{ vm103_id }}"
+proxmox_snapshot_name: "{{ proxmox_snapshot_default_name }}"
+proxmox_snapshot_description: "Managed by homelab-2-data-iac"

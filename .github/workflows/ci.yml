@@ -86,6 +86,42 @@ jobs:
             echo "Keine .sh-Dateien vorhanden – ShellCheck aktiv ab erstem Skript."
           fi
 
+      - name: Ansible Collections installieren (Stufe 1)
+        run: |
+          if [[ -f ansible/requirements.yml ]]; then
+            uv run ansible-galaxy collection install -r ansible/requirements.yml
+          fi
+
+      - name: Ansible Syntax Check (Stufe 1)
+        run: |
+          mapfile -t playbooks < <(git ls-files 'ansible/site.yml' 'ansible/playbooks/*.yml' 'ansible/playbooks/*.yaml')
+          if (( ${#playbooks[@]} > 0 )); then
+            for pb in "${playbooks[@]}"; do
+              echo "Syntax-Check: $pb"
+              ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" uv run ansible-playbook --syntax-check "$pb"
+            done
+          else
+            echo "Keine Ansible-Playbooks vorhanden."
+          fi
+
+      - name: Ansible Lint (Stufe 1)
+        run: |
+          if [[ -d ansible ]]; then
+            ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" uv run ansible-lint ansible/
+          fi
+
+      - name: Docker Compose Config Check (falls Stacks vorhanden)
+        run: |
+          mapfile -t compose_files < <(git ls-files '*compose*.yml' '*compose*.yaml')
+          if (( ${#compose_files[@]} > 0 )); then
+            for cf in "${compose_files[@]}"; do
+              echo "Compose-Config-Check: $cf"
+              docker compose -f "$cf" config -q
+            done
+          else
+            echo "Keine Compose-Dateien vorhanden – aktiv ab erstem Stack."
+          fi
+
       - name: Dependency Vulnerability Audit (pip-audit)
         run: uv run pip-audit --strict
 

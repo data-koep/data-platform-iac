@@ -1,0 +1,39 @@
+---
+vm_base_upgrade_packages: false
+vm_base_allow_reboot: false
+vm_base_unattended_docker: true
+vm_base_docker_network: "{{ docker_network }}"
+vm_base_tailscale_hostname: "{{ vm103_name }}"
+vm_base_tailscale_authkey: "{{ lookup('env', 'TAILSCALE_AUTHKEY') | default('', true) }}"
+
+vm_base_base_packages:
+  - ufw
+  - fail2ban
+  - git
+  - curl
+  - jq
+  - htop
+  - unzip
+  - rsync
+  - python3-venv
+  - unattended-upgrades
+  - apt-listchanges
+  - qemu-guest-agent
+  - ca-certificates
+  - gnupg
+
+vm_base_docker_conflicts:
+  - docker.io
+  - docker-doc
+  - docker-compose
+  - docker-compose-v2
+  - podman-docker
+  - containerd
+  - runc
+
+vm_base_docker_packages:
+  - docker-ce
+  - docker-ce-cli
+  - containerd.io
+  - docker-buildx-plugin
+  - docker-compose-plugin
