@@ -18,3 +18,9 @@ Schmales Data-Engineering-Monorepo (Ziel: VM 103 `de-platform`; 5-Bausteine-Kern
 - **Public Repo & Secrets:** Ausschließlich 100 % synthetische Daten; Secrets liegen nur in lokaler gitignored `.env` (`0600`) oder GitHub Secrets (geschützt durch `.agents/hooks.json`, `scripts/hooks/pre-commit` und CI-Secret-Scans).
 - **Workstation-Limit:** Lokal nur Mini-Fixtures (`< 50 MB`); GB-Datenmengen laufen ausschließlich auf VM 103.
 - **Abgeleitete Sichten:** Lokale Hilfsansichten wie `floorplan/` bleiben gitignored und gelten nicht als Wahrheitsquelle.
+
+## Code Review Rules
+- **Architektur & Einfachheit:** Hinterfrage Annahmen und Architekturentscheidungen gegen [docs/adr/0001-platform-architecture-and-workflow.md](docs/adr/0001-platform-architecture-and-workflow.md). Markiere Overengineering, unnötige Abstraktionen und Eigenentwicklungen dort, wo etablierte Bordmittel (PostgreSQL, DuckDB, dbt, Ansible, GitHub Actions) ausreichen.
+- **Data-Engineering-Risiken:** Prüfe gezielt auf Idempotenz, Datenintegrität/Reconciliation, inkrementelle Verarbeitung, Schema-Evolution, Fehlerbehandlung und operative Komplexität.
+- **Test-Abdeckung:** Benenne konkrete ungetestete Fehlerpfade, fehlende Negativtests für Guards oder Lücken im `red`-to-`green`-Nachweis.
+- **Evidenz & Trennschärfe:** Belege jedes Finding mit Datei und Zeile und trenne strikt in **Blocker** (nachgewiesener Fehler/Sicherheitslücke), **Risiko** (wahrscheinlicher Betriebs-/Datenbug) und **Hinweis** (subjektive Präferenz). Überspringe reine Linter-/Formatierungsfragen und melde „keine Findings“, wenn nichts Substantielles vorliegt.
