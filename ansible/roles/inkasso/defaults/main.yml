@@ -3,8 +3,9 @@ inkasso_stack_src: "{{ playbook_dir }}/../stacks/inkasso"
 inkasso_stack_dir: "{{ stacks_root }}/inkasso"
 inkasso_pgdata_dir: "{{ data_root }}/inkasso-pg"
 inkasso_container_name: inkasso-pg
-inkasso_pg_uid: "70"
-inkasso_pg_gid: "70"
+inkasso_pg_system_user: inkasso-pg
+inkasso_pg_uid: 70
+inkasso_pg_gid: 70
 
 inkasso_db_name: inkasso
 inkasso_admin_user: inkasso_admin

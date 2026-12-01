@@ -23,12 +23,30 @@
     - "{{ inkasso_stack_dir }}"
     - "{{ inkasso_stack_dir }}/sql"
 
+- name: Systemgruppe fuer Non-Root postgres anlegen
+  ansible.builtin.group:
+    name: "{{ inkasso_pg_system_user }}"
+    gid: "{{ inkasso_pg_gid }}"
+    system: true
+    state: present
+
+- name: Systembenutzer fuer Non-Root postgres anlegen
+  ansible.builtin.user:
+    name: "{{ inkasso_pg_system_user }}"
+    uid: "{{ inkasso_pg_uid }}"
+    group: "{{ inkasso_pg_system_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password_lock: true
+    state: present
+
 - name: Inkasso PGDATA-Verzeichnis fuer Non-Root postgres anlegen
   ansible.builtin.file:
     path: "{{ inkasso_pgdata_dir }}"
     state: directory
-    owner: "{{ inkasso_pg_uid }}"
-    group: "{{ inkasso_pg_gid }}"
+    owner: "{{ inkasso_pg_system_user }}"
+    group: "{{ inkasso_pg_system_user }}"
     mode: "0700"
 
 # ----- 2. Stack-Dateien & getrennte Secret-Env-Dateien -----
@@ -102,7 +120,9 @@
       - --wait
       - inkasso-pg
     chdir: "{{ inkasso_stack_dir }}"
-  when: (inkasso_pg_running.stdout | default('') | trim) != 'true'
+  when:
+    - not ansible_check_mode
+    - (inkasso_pg_running.stdout | default('') | trim) != 'true'
   changed_when: true
 
 - name: Ausstehende Handler fuer inkasso-pg ausfuehren
