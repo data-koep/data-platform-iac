@@ -26,10 +26,13 @@ import risk_gate as rg
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-4-argon",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
-TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
-RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0)
+RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
+FALLBACK_ONLY_HTTP_CODES: frozenset[int] = frozenset({404, 429})
+RETRY_DELAYS_S: tuple[float, ...] = (2.0,)
+DEFAULT_TIMEOUT_S = 35
 MAX_DIFF_CHARS = 60_000
 DIFF_EXCLUDED_FILES = frozenset({"uv.lock"})
 COMMENT_MARKER_PREFIX = "<!-- ai-cross-model-review:sha="
@@ -127,7 +130,9 @@ def extract_gemini_text(response_json: dict[str, Any]) -> str:
     return "\n\n".join(texts)
 
 
-def call_gemini_api(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 90) -> str:
+def call_gemini_api(
+    *, api_key: str, model: str, user_prompt: str, timeout_s: int = DEFAULT_TIMEOUT_S
+) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
@@ -174,11 +179,11 @@ def call_gemini_with_fallback(
     api_key: str,
     models: Sequence[str],
     user_prompt: str,
-    timeout_s: int = 90,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
     retry_delays: Sequence[float] = RETRY_DELAYS_S,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, str]:
-    """Ruft Gemini mit Backoff-Retries und Modell-Fallback bei 503/429/404 auf."""
+    """Ruft Gemini mit Backoff-Retry bei 5xx und schnellem Modell-Fallback bei 429/404 auf."""
     errors: list[str] = []
     for model in models:
         max_attempts = len(retry_delays) + 1
@@ -195,10 +200,12 @@ def call_gemini_with_fallback(
                 msg = f"{model} (Versuch {attempt}/{max_attempts}): {_format_http_error(exc)}"
                 errors.append(msg)
                 sys.stderr.write(f"Warnung: {msg}\n")
-                if exc.code in TRANSIENT_HTTP_CODES and attempt < max_attempts:
+                if exc.code in FALLBACK_ONLY_HTTP_CODES:
+                    break
+                if exc.code in RETRYABLE_HTTP_CODES and attempt < max_attempts:
                     sleep_fn(retry_delays[attempt - 1])
                     continue
-                if exc.code in TRANSIENT_HTTP_CODES or exc.code == 404:
+                if exc.code in RETRYABLE_HTTP_CODES:
                     break
                 raise RuntimeError(msg) from exc
             except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
