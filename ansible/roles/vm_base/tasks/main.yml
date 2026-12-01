@@ -79,6 +79,7 @@
   ansible.builtin.get_url:
     url: https://download.docker.com/linux/ubuntu/gpg
     dest: /etc/apt/keyrings/docker.asc
+    checksum: "sha256:{{ vm_base_docker_gpg_sha256 }}"
     owner: root
     group: root
     mode: "0644"
@@ -175,6 +176,7 @@
   ansible.builtin.get_url:
     url: "https://pkgs.tailscale.com/stable/ubuntu/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
     dest: /etc/apt/keyrings/tailscale-archive-keyring.gpg
+    checksum: "sha256:{{ vm_base_tailscale_gpg_sha256 }}"
     owner: root
     group: root
     mode: "0644"

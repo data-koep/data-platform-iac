@@ -5,6 +5,8 @@ vm_base_unattended_docker: true
 vm_base_docker_network: "{{ docker_network }}"
 vm_base_tailscale_hostname: "{{ vm103_name }}"
 vm_base_tailscale_authkey: "{{ lookup('env', 'TAILSCALE_AUTHKEY') | default('', true) }}"
+vm_base_docker_gpg_sha256: "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
+vm_base_tailscale_gpg_sha256: "3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39"
 
 vm_base_base_packages:
   - ufw
