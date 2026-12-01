@@ -2,8 +2,11 @@
 """Deterministisches Pfad-basiertes Risk Gate für Pull Requests (ADR 0001).
 
 Klassifiziert geänderte Dateien objektiv in LOW / STANDARD / HIGH / CRITICAL
-und erzwingt bei HIGH / CRITICAL sowohl einen ausgefüllten Evidenz-Block im
-PR-Body als auch das zugehörige menschlich gesetzte GitHub-Label.
+und erzwingt bei HIGH / CRITICAL:
+1. Menschlich gesetztes GitHub-Label (`verified:high` bzw. `verified:critical`).
+2. Nachweis-Evidenz: ENTWEDER ausgefüllter Abschnitt `## Verification & Review Evidence`
+   im PR-Body ODER ein aktueller, Commit-gebundener Cross-Model-Review-Kommentar
+   (`<!-- ai-cross-model-review:sha=<HEAD_SHA> -->`).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ _CRITICAL_EXACT: frozenset[str] = frozenset(
         ".github/CODEOWNERS",
         "tests/test_agent_hooks.py",
         "tests/test_repo_policies.py",
+        "tests/test_ai_review.py",
     }
 )
 _CRITICAL_PREFIXES: tuple[str, ...] = (
@@ -76,6 +80,7 @@ _EVIDENCE_HEADING_RE = re.compile(r"(?im)^##\s+Verification\s*&\s*Review\s+Evide
 _NEXT_H2_RE = re.compile(r"(?m)^##\s+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
+_AI_REVIEW_MARKER_RE = re.compile(r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})\s*-->")
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
         "tbd",
@@ -178,7 +183,6 @@ def has_filled_evidence(pr_body: str) -> bool:
         line = raw_line.strip()
         if not line or _UNCHECKED_BOX_RE.match(line):
             continue
-        # Entfernt reine Markdown-Bullet-/Label-Präfixe wie "- Cross-Model-Review:"
         cleaned = re.sub(r"^[-*]\s*(?:\[[xX]\]\s*)?", "", line).strip()
         if ":" in cleaned:
             _, after_colon = cleaned.split(":", 1)
@@ -193,12 +197,27 @@ def has_filled_evidence(pr_body: str) -> bool:
     return bool(meaningful_lines) and total_chars >= _MIN_EVIDENCE_CHARS
 
 
+def has_current_ai_review(comments_text: str, head_sha: str) -> bool:
+    """Prüft, ob ein AI-Review-Kommentar exakt für den aktuellen `head_sha` vorliegt."""
+    clean_sha = head_sha.strip().lower()
+    if len(clean_sha) < 7:
+        return False
+    for match in _AI_REVIEW_MARKER_RE.finditer(comments_text):
+        reviewed_sha = match.group(1).lower()
+        if clean_sha == reviewed_sha or clean_sha.startswith(reviewed_sha):
+            return True
+    return False
+
+
 def evaluate_pr(
     changed_paths: Sequence[str],
     pr_body: str,
     labels: Iterable[str],
+    *,
+    head_sha: str = "",
+    review_comments: str = "",
 ) -> GateResult:
-    """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz und Labels."""
+    """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz/Review und Labels."""
     risk_level, matched = classify_paths(changed_paths)
     label_set = {lbl.strip().lower() for lbl in labels if lbl.strip()}
 
@@ -222,22 +241,31 @@ def evaluate_pr(
     if not has_label:
         reasons.append(
             f"Fehlendes menschliches Freigabe-Label `{required_label}` "
-            "(nach Cross-Model-Review im frischen Chat & Evidenzprüfung auf GitHub setzen)."
+            "(nach Prüfung des Reviews auf GitHub mit 1 Klick setzen)."
         )
 
-    if not has_filled_evidence(pr_body):
+    body_evidence_ok = has_filled_evidence(pr_body)
+    if not body_evidence_ok:
         reasons.append(
             "Abschnitt `## Verification & Review Evidence` im PR-Body fehlt oder enthält "
-            "noch keine konkrete Nachweis-Evidenz (Cross-Model-Review / Real-Scope-Output)."
+            "noch keine konkrete Nachweis-Evidenz (`red`-to-`green` / Real-Scope-Output)."
+        )
+
+    ai_review_current = has_current_ai_review(review_comments, head_sha)
+    if not reasons:
+        review_note = (
+            " + aktuelles Bot-AI-Review für diesen Commit vorhanden" if ai_review_current else ""
+        )
+        reasons.append(
+            f"Risikoklasse {risk_level}: Label `{required_label}` und Evidenz-Block vorhanden"
+            f"{review_note}."
         )
 
     return GateResult(
         risk_level=risk_level,
-        passed=not reasons,
+        passed=has_label and body_evidence_ok,
         required_label=required_label,
-        reasons=tuple(reasons)
-        if reasons
-        else (f"Risikoklasse {risk_level}: Label `{required_label}` und Evidenz-Block vorhanden.",),
+        reasons=tuple(reasons),
         matched_paths=matched,
     )
 
@@ -291,6 +319,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Pfad zu Datei mit dem PR-Body (Fallback: Env PR_BODY)",
     )
     parser.add_argument(
+        "--review-comments-file",
+        type=Path,
+        default=None,
+        help="Optionaler Pfad zu Datei mit bestehenden PR-Kommentaren",
+    )
+    parser.add_argument(
+        "--head-sha",
+        default=None,
+        help="Aktueller PR-Head-Commit-SHA (Fallback: Env HEAD_SHA)",
+    )
+    parser.add_argument(
         "--labels",
         default=None,
         help="Komma-getrennte PR-Labels (Fallback: Env PR_LABELS)",
@@ -303,10 +342,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         pr_body = os.environ.get("PR_BODY", "")
 
+    if args.review_comments_file is not None and args.review_comments_file.is_file():
+        review_comments = args.review_comments_file.read_text(encoding="utf-8")
+    else:
+        review_comments = os.environ.get("PR_COMMENTS", "")
+
+    head_sha = args.head_sha if args.head_sha is not None else os.environ.get("HEAD_SHA", "")
     raw_labels = args.labels if args.labels is not None else os.environ.get("PR_LABELS", "")
     labels = [lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()]
 
-    result = evaluate_pr(changed, pr_body, labels)
+    result = evaluate_pr(
+        changed,
+        pr_body,
+        labels,
+        head_sha=head_sha,
+        review_comments=review_comments,
+    )
     summary = format_summary(result)
     sys.stdout.write(summary)
 
