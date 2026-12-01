@@ -1,0 +1,7 @@
+# MANAGED BY ANSIBLE
+Types: deb
+URIs: https://pkgs.tailscale.com/stable/ubuntu
+Suites: {{ ansible_facts['distribution_release'] }}
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/tailscale-archive-keyring.gpg

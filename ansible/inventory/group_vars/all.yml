@@ -1,0 +1,33 @@
+---
+# Zentrale, NICHT geheime Infrastruktur-Parameter (ADR 0001).
+# Optionale Secrets (z. B. TAILSCALE_AUTHKEY) stammen ausschließlich aus lokaler .env (0600).
+proxmox_host_ip: 192.168.0.50
+proxmox_node_storage: local-lvm
+proxmox_bridge: vmbr0
+
+template_vm_id: 9000
+legacy_vm_ids:
+  - 101
+  - 102
+
+vm103_id: 103
+vm103_name: de-platform
+vm103_cidr: 192.168.0.103/24
+vm103_ip: "{{ vm103_cidr.split('/')[0] }}"
+vm103_cores: 4
+vm103_memory: 12288
+vm103_disk: 55G
+
+gateway_ip: 192.168.0.1
+nameserver_ip: 192.168.0.1
+lan_cidr: 192.168.0.0/24
+
+target_user: deploy
+ssh_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+
+stacks_root: /opt/stacks
+data_root: /srv/data
+docker_network: de-platform
+
+proxmox_snapshot_default_name: s01_vm103_base
+proxmox_snapshot_description: "Managed by homelab-2-data-iac"

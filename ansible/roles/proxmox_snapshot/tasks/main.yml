@@ -1,0 +1,34 @@
+---
+- name: Snapshot-Namen gegen Proxmox-Namensregel pruefen
+  ansible.builtin.assert:
+    that:
+      - proxmox_snapshot_name is match('^[A-Za-z][A-Za-z0-9_-]{1,39}$')
+    fail_msg: >-
+      Ungueltiger Proxmox-Snapshot-Name '{{ proxmox_snapshot_name }}'
+      (muss mit Buchstabe beginnen, max. 40 Zeichen [A-Za-z0-9_-]).
+
+- name: Vorhandene Proxmox-Snapshots abfragen | {{ proxmox_snapshot_vm_id }}
+  ansible.builtin.command:
+    argv:
+      - qm
+      - listsnapshot
+      - "{{ proxmox_snapshot_vm_id | string }}"
+  register: proxmox_snapshot_list
+  changed_when: false
+  check_mode: false
+
+- name: Proxmox-Snapshot idempotent erstellen | {{ proxmox_snapshot_name }}
+  ansible.builtin.command:
+    argv:
+      - qm
+      - snapshot
+      - "{{ proxmox_snapshot_vm_id | string }}"
+      - "{{ proxmox_snapshot_name }}"
+      - --description
+      - "{{ proxmox_snapshot_description }}"
+  when: >-
+    not (
+      proxmox_snapshot_list.stdout
+      is regex('(?m)`->\\s+' ~ (proxmox_snapshot_name | regex_escape) ~ '\\b')
+    )
+  changed_when: true

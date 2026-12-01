@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
+import shutil
+import stat
+import subprocess
 import tokenize
 from pathlib import Path
 from typing import Any
@@ -336,3 +340,164 @@ def test_harness_log_csv_schema_and_codeowners_valid() -> None:
 
     codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
     assert "@data-koep" in codeowners
+
+
+# ---------------- 6. Ansible Anti-Drift, Day-0 Isolation & Wrapper ---------------- #
+
+
+def find_missing_managed_headers(templates_root: Path) -> list[str]:
+    """Prueft, ob alle Nicht-JSON-Templates `# MANAGED BY ANSIBLE` enthalten."""
+    missing: list[str] = []
+    if not templates_root.exists():
+        return missing
+    for tpl in sorted(templates_root.rglob("*.j2")):
+        if tpl.name.endswith(".json.j2"):
+            continue
+        text = tpl.read_text(encoding="utf-8")
+        if "# MANAGED BY ANSIBLE" not in text:
+            missing.append(tpl.as_posix())
+    return missing
+
+
+def test_ansible_templates_carry_managed_header_and_negative(tmp_path: Path) -> None:
+    missing = find_missing_managed_headers(REPO_ROOT / "ansible" / "roles")
+    assert not missing, "Templates ohne `# MANAGED BY ANSIBLE`:\n" + "\n".join(missing)
+
+    # Negativtest: fehlender Header muss erkannt werden
+    bad_tpl = tmp_path / "bad.conf.j2"
+    bad_tpl.write_text("PermitRootLogin no\n", encoding="utf-8")
+    assert find_missing_managed_headers(tmp_path) == [bad_tpl.as_posix()]
+
+
+def test_day0_playbook_is_isolated_and_non_destructive() -> None:
+    site_path = REPO_ROOT / "ansible" / "site.yml"
+    day0_path = REPO_ROOT / "ansible" / "playbooks" / "00-proxmox-vm103.yml"
+
+    site_data = yaml.safe_load(site_path.read_text(encoding="utf-8"))
+    assert isinstance(site_data, list)
+    for play in site_data:
+        assert isinstance(play, dict)
+        assert play.get("hosts") != "proxmox", "site.yml darf niemals auf Proxmox laufen"
+        assert "00-proxmox" not in str(play)
+
+    day0_text = day0_path.read_text(encoding="utf-8")
+    assert "destroy" not in day0_text.lower(), "Day-0-Playbook darf niemals VMs/Disks loeschen"
+    assert "delsnapshot" not in day0_text.lower(), "Day-0-Playbook darf keine Snapshots loeschen"
+    assert rg.classify_path("ansible/playbooks/00-proxmox-vm103.yml") == "CRITICAL"
+
+
+def _init_temp_wrapper_repo(tmp_path: Path, stub_exit_code: int = 0) -> tuple[Path, Path, Path]:
+    """Erzeugt ein minimales Git-Repo mit Kopie von scripts/run-playbook.sh und Stub-Ansible."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "ansible" / "playbooks").mkdir(parents=True)
+    wrapper = repo / "scripts" / "run-playbook.sh"
+    shutil.copy2(REPO_ROOT / "scripts" / "run-playbook.sh", wrapper)
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+    (repo / "ansible" / "ansible.cfg").write_text("[defaults]\n", encoding="utf-8")
+    (repo / "ansible" / "site.yml").write_text(
+        "---\n- hosts: localhost\n  tasks: []\n", encoding="utf-8"
+    )
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "CI Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "ansible_calls.log"
+    stub = bin_dir / "ansible-playbook"
+    stub.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{log_file}"\nexit {stub_exit_code}\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return repo, wrapper, log_file
+
+
+def test_run_playbook_wrapper_blocks_dirty_git_status_negative(tmp_path: Path) -> None:
+    repo, wrapper, log_file = _init_temp_wrapper_repo(tmp_path)
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ.get('PATH', '')}"}
+
+    # Fall 1: Modifizierte tracked Datei
+    (repo / "ansible" / "site.yml").write_text("---\n# drift\n", encoding="utf-8")
+    res_mod = subprocess.run(
+        [str(wrapper), "site.yml", "--check", "--diff"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_mod.returncode != 0
+    assert "dirty git status" in res_mod.stderr.lower()
+    assert not log_file.exists(), "Ansible darf bei dirty git status niemals starten"
+
+    # Fall 2: Untracked Datei
+    subprocess.run(["git", "checkout", "--", "ansible/site.yml"], cwd=repo, check=True)
+    (repo / "untracked.txt").write_text("drift\n", encoding="utf-8")
+    res_untracked = subprocess.run(
+        [str(wrapper), "site.yml", "--check", "--diff"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_untracked.returncode != 0
+    assert "dirty git status" in res_untracked.stderr.lower()
+    assert not log_file.exists()
+
+
+def test_run_playbook_wrapper_enforces_preflight_check_before_apply(tmp_path: Path) -> None:
+    repo, wrapper, log_file = _init_temp_wrapper_repo(tmp_path)
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ.get('PATH', '')}"}
+
+    # Dry-Run: genau 1 Aufruf
+    res_dry = subprocess.run(
+        [str(wrapper), "site.yml", "--check", "--diff"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dry.returncode == 0, res_dry.stderr
+    calls_dry = log_file.read_text(encoding="utf-8").splitlines()
+    assert calls_dry == ["site.yml --check --diff"]
+
+    # Apply-Modus: zwingend zuerst --check --diff, danach --diff
+    log_file.unlink()
+    res_apply = subprocess.run(
+        [str(wrapper), "site.yml"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_apply.returncode == 0, res_apply.stderr
+    calls_apply = log_file.read_text(encoding="utf-8").splitlines()
+    assert calls_apply == ["site.yml --check --diff", "site.yml --diff"]
+
+
+def test_run_playbook_wrapper_aborts_apply_when_preflight_fails_negative(tmp_path: Path) -> None:
+    repo, wrapper, log_file = _init_temp_wrapper_repo(tmp_path, stub_exit_code=4)
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ.get('PATH', '')}"}
+
+    res = subprocess.run(
+        [str(wrapper), "site.yml"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 4
+    calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert calls == ["site.yml --check --diff"], (
+        "Apply darf nach fehlgeschlagenem Pre-Flight nicht laufen"
+    )

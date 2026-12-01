@@ -1,0 +1,10 @@
+---
+# Idempotenter Proxmox-Snapshot fuer VM 103 (z. B. s01_vm103_base).
+# Aufruf: scripts/run-playbook.sh playbooks/proxmox-snapshot.yml -e snapshot_name=s01_vm103_base
+- name: Proxmox-Snapshot fuer VM 103 anlegen
+  hosts: proxmox
+  gather_facts: false
+
+  roles:
+    - role: proxmox_snapshot
+      tags: [snapshot]

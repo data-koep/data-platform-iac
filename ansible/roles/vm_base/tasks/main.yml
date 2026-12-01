@@ -1,0 +1,363 @@
+---
+# ----- 1. OS-Basis, Unattended Upgrades & Verzeichnisse -----
+- name: Optionales OS-Paket-Upgrade ausfuehren
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: safe
+    autoremove: true
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: vm_base_upgrade_packages | bool
+
+- name: Basis-Pakete installieren
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+    name: "{{ vm_base_base_packages }}"
+    state: present
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: Pruefen ob qemu-guest-agent installiert ist
+  ansible.builtin.stat:
+    path: /usr/sbin/qemu-ga
+  register: vm_base_qemu_ga_bin
+  check_mode: false
+
+- name: Dienst qemu-guest-agent aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: qemu-guest-agent
+    state: started
+    enabled: true
+  when: not ansible_check_mode or vm_base_qemu_ga_bin.stat.exists
+
+- name: Unattended-Upgrades konfigurieren
+  ansible.builtin.template:
+    src: 20auto-upgrades.j2
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Unattended-Upgrades fuer Docker-Repo konfigurieren
+  ansible.builtin.template:
+    src: 52unattended-docker.j2
+    dest: /etc/apt/apt.conf.d/52unattended-docker
+    owner: root
+    group: root
+    mode: "0644"
+  when: vm_base_unattended_docker | bool
+
+- name: Verzeichnis /etc/apt/keyrings sicherstellen
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Plattform-Verzeichnisse fuer Stacks und Daten anlegen
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0755"
+  loop:
+    - "{{ stacks_root }}"
+    - "{{ data_root }}"
+
+# ----- 2. Docker Engine & Compose V2 (offizielles APT-Repo) -----
+- name: Konfliktbehaftete Docker-Pakete entfernen
+  ansible.builtin.apt:
+    name: "{{ vm_base_docker_conflicts }}"
+    state: absent
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: Docker GPG-Key hinterlegen
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    checksum: "sha256:{{ vm_base_docker_gpg_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Docker APT-Repo (deb822) konfigurieren
+  ansible.builtin.template:
+    src: docker.sources.j2
+    dest: /etc/apt/sources.list.d/docker.sources
+    owner: root
+    group: root
+    mode: "0644"
+  register: vm_base_docker_sources
+
+- name: Pruefen ob Docker APT-Repo bereits vorhanden ist
+  ansible.builtin.stat:
+    path: /etc/apt/sources.list.d/docker.sources
+  register: vm_base_docker_repo_file
+  check_mode: false
+
+- name: Docker Engine und Compose V2 installieren
+  ansible.builtin.apt:
+    update_cache: "{{ vm_base_docker_sources.changed or not ansible_check_mode }}"
+    cache_valid_time: "{{ 0 if vm_base_docker_sources.changed else 3600 }}"
+    name: "{{ vm_base_docker_packages }}"
+    state: present
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: not ansible_check_mode or vm_base_docker_repo_file.stat.exists
+
+- name: Verzeichnis /etc/docker sicherstellen
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Docker-Daemon Log-Rotation konfigurieren
+  ansible.builtin.template:
+    src: daemon.json.j2
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart docker
+
+- name: Pruefen ob Docker-Binary installiert ist
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: vm_base_docker_bin
+  check_mode: false
+
+- name: Docker-Dienst aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: docker
+    state: started
+    enabled: true
+  when: not ansible_check_mode or vm_base_docker_bin.stat.exists
+
+- name: Zielbenutzer der docker-Gruppe hinzufuegen
+  ansible.builtin.user:
+    name: "{{ target_user }}"
+    groups: docker
+    append: true
+  when: not ansible_check_mode or vm_base_docker_bin.stat.exists
+
+- name: Existenz des Docker-Netzes pruefen | {{ vm_base_docker_network }}
+  ansible.builtin.command:
+    argv:
+      - docker
+      - network
+      - inspect
+      - "{{ vm_base_docker_network }}"
+  register: vm_base_docker_net
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not ansible_check_mode or vm_base_docker_bin.stat.exists
+
+- name: Gemeinsames Docker-Netz anlegen | {{ vm_base_docker_network }}
+  ansible.builtin.command:
+    argv:
+      - docker
+      - network
+      - create
+      - "{{ vm_base_docker_network }}"
+  when:
+    - not ansible_check_mode or vm_base_docker_bin.stat.exists
+    - (vm_base_docker_net.rc | default(1)) != 0
+  changed_when: true
+
+# ----- 3. Tailscale (offizielles APT-Repo, direkt auf VM 103) -----
+- name: Tailscale GPG-Key hinterlegen
+  ansible.builtin.get_url:
+    url: "https://pkgs.tailscale.com/stable/ubuntu/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
+    dest: /etc/apt/keyrings/tailscale-archive-keyring.gpg
+    checksum: "sha256:{{ vm_base_tailscale_gpg_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Tailscale APT-Repo (deb822) konfigurieren
+  ansible.builtin.template:
+    src: tailscale.sources.j2
+    dest: /etc/apt/sources.list.d/tailscale.sources
+    owner: root
+    group: root
+    mode: "0644"
+  register: vm_base_tailscale_sources
+
+- name: Pruefen ob Tailscale APT-Repo bereits vorhanden ist
+  ansible.builtin.stat:
+    path: /etc/apt/sources.list.d/tailscale.sources
+  register: vm_base_tailscale_repo_file
+  check_mode: false
+
+- name: Tailscale-Paket installieren
+  ansible.builtin.apt:
+    update_cache: "{{ vm_base_tailscale_sources.changed or not ansible_check_mode }}"
+    cache_valid_time: "{{ 0 if vm_base_tailscale_sources.changed else 3600 }}"
+    name: tailscale
+    state: present
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: not ansible_check_mode or vm_base_tailscale_repo_file.stat.exists
+
+- name: Pruefen ob Tailscale-Binary installiert ist
+  ansible.builtin.stat:
+    path: /usr/bin/tailscale
+  register: vm_base_tailscale_bin
+  check_mode: false
+
+- name: Dienst tailscaled aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: tailscaled
+    state: started
+    enabled: true
+  when: not ansible_check_mode or vm_base_tailscale_bin.stat.exists
+
+- name: Aktuellen Tailscale-Verbindungsstatus pruefen
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - status
+      - --json
+  register: vm_base_tailscale_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not ansible_check_mode or vm_base_tailscale_bin.stat.exists
+
+- name: Tailscale-Status auswerten
+  ansible.builtin.set_fact:
+    vm_base_tailscale_running: >-
+      {{ (vm_base_tailscale_status.stdout | default('{}') | from_json).get('BackendState', '') == 'Running' }}
+  when:
+    - not ansible_check_mode or vm_base_tailscale_bin.stat.exists
+    - (vm_base_tailscale_status.rc | default(1)) == 0
+
+- name: Tailscale mit optionalem Auth-Key aus lokaler .env verbinden
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - up
+      - "--authkey={{ vm_base_tailscale_authkey }}"
+      - "--hostname={{ vm_base_tailscale_hostname }}"
+  no_log: true
+  changed_when: true
+  when:
+    - not (vm_base_tailscale_running | default(false) | bool)
+    - vm_base_tailscale_authkey | length > 0
+
+- name: Hinweis falls Tailscale noch interaktiv angemeldet werden muss
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale ist installiert, aber noch nicht angemeldet. Bitte einmalig auf VM 103 ausfuehren:
+      sudo tailscale up --hostname={{ vm_base_tailscale_hostname }}
+  when:
+    - not (vm_base_tailscale_running | default(false) | bool)
+    - vm_base_tailscale_authkey | length == 0
+
+# ----- 4. SSHD-Haertung, UFW & fail2ban -----
+- name: SSHD-Haertung deployen
+  ansible.builtin.template:
+    src: 99-de-platform-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/99-de-platform-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/sshd -t -f %s"
+  notify: Reload ssh
+
+- name: Pruefen ob UFW installiert ist
+  ansible.builtin.stat:
+    path: /usr/sbin/ufw
+  register: vm_base_ufw_bin
+  check_mode: false
+
+- name: UFW Default-Policy fuer eingehenden Verkehr auf deny setzen
+  community.general.ufw:
+    default: deny
+    direction: incoming
+  when: not ansible_check_mode or vm_base_ufw_bin.stat.exists
+
+- name: UFW Default-Policy fuer ausgehenden Verkehr auf allow setzen
+  community.general.ufw:
+    default: allow
+    direction: outgoing
+  when: not ansible_check_mode or vm_base_ufw_bin.stat.exists
+
+- name: UFW SSH-Zugriff ausschliesslich aus dem LAN erlauben
+  community.general.ufw:
+    rule: allow
+    src: "{{ lan_cidr }}"
+    port: "22"
+    proto: tcp
+  when: not ansible_check_mode or vm_base_ufw_bin.stat.exists
+
+- name: UFW eingehenden Verkehr ueber Tailscale erlauben
+  community.general.ufw:
+    rule: allow
+    interface: tailscale0
+    direction: in
+  when: not ansible_check_mode or vm_base_ufw_bin.stat.exists
+
+- name: UFW aktivieren
+  community.general.ufw:
+    state: enabled
+  when: not ansible_check_mode or vm_base_ufw_bin.stat.exists
+
+- name: Verzeichnis /etc/fail2ban/jail.d sicherstellen
+  ansible.builtin.file:
+    path: /etc/fail2ban/jail.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Fail2ban sshd-Jail konfigurieren
+  ansible.builtin.template:
+    src: sshd.local.j2
+    dest: /etc/fail2ban/jail.d/sshd.local
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fail2ban
+
+- name: Pruefen ob fail2ban installiert ist
+  ansible.builtin.stat:
+    path: /usr/bin/fail2ban-client
+  register: vm_base_fail2ban_bin
+  check_mode: false
+
+- name: Dienst fail2ban aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: fail2ban
+    state: started
+    enabled: true
+  when: not ansible_check_mode or vm_base_fail2ban_bin.stat.exists
+
+- name: Pruefen ob ein Kernel-Update einen Neustart erfordert
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: vm_base_reboot_required
+  check_mode: false
+
+- name: Host neu starten (nur falls opt-in vm_base_allow_reboot=true)
+  ansible.builtin.reboot:
+    reboot_timeout: 600
+  when:
+    - vm_base_reboot_required.stat.exists
+    - vm_base_allow_reboot | bool
+
+- name: Hinweis bei ausstehendem Host-Neustart ausgeben
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} meldet /var/run/reboot-required
+      (opt-in Reboot via -e vm_base_allow_reboot=true).
+  when:
+    - vm_base_reboot_required.stat.exists
+    - not (vm_base_allow_reboot | bool)

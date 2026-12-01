@@ -2,3 +2,4 @@ date,issue,pr,risk_level,category,mode,model,harness_sha,gate_catches,human_inte
 2026-12-01,bootstrap,n/a,CRITICAL,governance,pair,Gemini,initial,none,0,aligned,"ADR 0001 finalized via /grill-me; Stage-0 quality gates defined"
 2026-12-01,#1,#12,CRITICAL,security,ai-draft,Gemini,f97bfba,"pytest:1,ruleset:1",1,merged,"Hardened H1/H2 against gh CLI & ~/.config/gh; verified GH013 ruleset block and Risk Gate end-to-end"
 2026-12-01,#1,#13,CRITICAL,ci,ai-draft,Gemini,ae5350d,"ai-review:2,ruff:3,api-503:1",2,merged,"Split ci/risk-gate workflows, added Gemini PR reviewer and 1-click PR links; AI reviewer caught real OR-weakening bug in risk_gate.py"
+2026-12-01,#2,pending,CRITICAL,infra,ai-draft,Gemini,e259177,"ansible-lint:16,check-mode:2",2,ready-for-pr,"Provisioned VM 103 (de-platform) via isolated Day-0 playbook, deployed hardened Docker+Tailscale base, added Clean-Git wrapper & CI Stage 1, verified changed=0 and snapshot s01_vm103_base"
