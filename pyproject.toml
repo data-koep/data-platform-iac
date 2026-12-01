@@ -32,8 +32,9 @@ known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link"]
 "tests/**/*.py" = ["S101", "S603", "S607"]
 # Lokaler Git-Hook ruft fest kodierte git/uv-Kommandos ohne Shell auf und parst gestagtes .drawio-XML
 "scripts/hooks/pre-commit" = ["S314", "S603", "S607"]
-# CI-Skripte rufen fest kodierte git-Kommandos ohne Shell auf; Gemini-Endpunkt ist fest https://
-"scripts/ci/*.py" = ["S310", "S603", "S607"]
+# CI-Skripte rufen fest kodierte git-Kommandos ohne Shell auf; S310 nur für festen https://-Gemini-Call
+"scripts/ci/*.py" = ["S603", "S607"]
+"scripts/ci/ai_review.py" = ["S310", "S603", "S607"]
 
 [tool.ruff.format]
 quote-style = "double"

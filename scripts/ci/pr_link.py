@@ -17,7 +17,7 @@ from collections.abc import Sequence
 import risk_gate as rg
 
 _GITHUB_REMOTE_RE = re.compile(
-    r"(?:git@github\.com:|https://github\.com/)([^/\s]+/[^/\s.]+?)(?:\.git)?$"
+    r"(?:git@github\.com:|https://github\.com/)([^/\s]+/[^/\s]+?)(?:\.git)?$"
 )
 
 

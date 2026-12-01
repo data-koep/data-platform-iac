@@ -244,22 +244,28 @@ def evaluate_pr(
             "(nach Prüfung des Reviews auf GitHub mit 1 Klick setzen)."
         )
 
-    evidence_ok = has_filled_evidence(pr_body) or has_current_ai_review(review_comments, head_sha)
-    if not evidence_ok:
+    body_evidence_ok = has_filled_evidence(pr_body)
+    if not body_evidence_ok:
         reasons.append(
-            "Weder ein aktueller AI-Review-Kommentar für diesen Commit noch ein ausgefüllter "
-            "Abschnitt `## Verification & Review Evidence` im PR-Body vorhanden."
+            "Abschnitt `## Verification & Review Evidence` im PR-Body fehlt oder enthält "
+            "noch keine konkrete Nachweis-Evidenz (`red`-to-`green` / Real-Scope-Output)."
+        )
+
+    ai_review_current = has_current_ai_review(review_comments, head_sha)
+    if not reasons:
+        review_note = (
+            " + aktuelles Bot-AI-Review für diesen Commit vorhanden" if ai_review_current else ""
+        )
+        reasons.append(
+            f"Risikoklasse {risk_level}: Label `{required_label}` und Evidenz-Block vorhanden"
+            f"{review_note}."
         )
 
     return GateResult(
         risk_level=risk_level,
-        passed=not reasons,
+        passed=has_label and body_evidence_ok,
         required_label=required_label,
-        reasons=tuple(reasons)
-        if reasons
-        else (
-            f"Risikoklasse {risk_level}: Label `{required_label}` und Review-Evidenz vorhanden.",
-        ),
+        reasons=tuple(reasons),
         matched_paths=matched,
     )
 

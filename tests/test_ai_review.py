@@ -18,41 +18,49 @@ import risk_gate as rg
 # ---------------- risk_gate: Commit-gebundener AI-Review-Kommentar ---------------- #
 
 
-def test_risk_gate_accepts_current_sha_review_comment_and_rejects_stale_sha() -> None:
+def test_risk_gate_keeps_pr_body_evidence_mandatory_even_with_ai_review() -> None:
     head_sha = "f97bfbaae51234567890abcdef1234567890abcd"
     old_sha = "1111111111111111111111111111111111111111"
     fresh_comment = f"{ar.review_marker(head_sha)}\n### Review OK"
     stale_comment = f"{ar.review_marker(old_sha)}\n### Alter Review"
+    good_body = (
+        "## Verification & Review Evidence\n"
+        "- **Real-Scope-Verification:** uv run pytest -> 69 passed\n"
+    )
 
-    # Negativtest: veralteter Commit-SHA darf bei leerem PR-Body NICHT genügen
-    stale_res = rg.evaluate_pr(
+    assert rg.has_current_ai_review(fresh_comment, head_sha) is True
+    assert rg.has_current_ai_review(stale_comment, head_sha) is False
+
+    # Negativtest: Bot-Kommentar + Label OHNE Evidenz-Block im PR-Body MUSS blockieren!
+    no_body_res = rg.evaluate_pr(
         [".github/workflows/ci.yml"],
         pr_body="",
         labels=["verified:critical"],
         head_sha=head_sha,
-        review_comments=stale_comment,
+        review_comments=fresh_comment,
     )
-    assert stale_res.passed is False
+    assert no_body_res.passed is False
 
-    # Negativtest: aktueller Review-Kommentar OHNE menschliches Label muss weiterhin blockieren
+    # Negativtest: Evidenz-Block + Bot-Kommentar OHNE menschliches Label MUSS blockieren!
     no_label_res = rg.evaluate_pr(
         [".github/workflows/ci.yml"],
-        pr_body="",
+        pr_body=good_body,
         labels=[],
         head_sha=head_sha,
         review_comments=fresh_comment,
     )
     assert no_label_res.passed is False
 
-    # Positivtest: aktueller Review-Kommentar + menschliches Label -> PASS ohne manuelles Copy-Paste
+    # Positivtest: Evidenz-Block + menschliches Label (+ aktuelles Bot-Review) -> PASS
     ok_res = rg.evaluate_pr(
         [".github/workflows/ci.yml"],
-        pr_body="",
+        pr_body=good_body,
         labels=["verified:critical"],
         head_sha=head_sha,
         review_comments=fresh_comment,
     )
     assert ok_res.passed is True
+    assert "Bot-AI-Review" in ok_res.reasons[0]
 
 
 # ---------------- ai_review.py ---------------- #
@@ -208,6 +216,10 @@ def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
     assert (
         pl.parse_github_repo("https://github.com/data-koep/data-platform-iac.git")
         == "data-koep/data-platform-iac"
+    )
+    assert (
+        pl.parse_github_repo("https://github.com/data-koep/data.platform.v2.git")
+        == "data-koep/data.platform.v2"
     )
     with pytest.raises(ValueError, match="GitHub-Repo"):
         pl.parse_github_repo("https://example.com/local/repo")

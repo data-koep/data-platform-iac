@@ -48,6 +48,8 @@ _SYSTEM_PROMPT = (
     "3. `## Verdict`: Nenne die Anzahl offener Critical/High-Findings als klare Zeile "
     "`Critical/High Findings: <N>` und fasse in 2 Sätzen zusammen, worauf der Mensch vor dem "
     "Klick auf `verified:high`/`verified:critical` achten sollte.\n"
+    "Spekuliere nicht anhand deines Trainings-Cutoffs über die Existenz neuer Modellnamen oder "
+    "Paketversionen, wenn kein konkreter Fehler vorliegt. "
     "Bleibe präzise, evidenzbasiert (Datei + Zeile zitieren) und unter 450 Wörtern."
 )
 
