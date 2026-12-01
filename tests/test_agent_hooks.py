@@ -75,6 +75,10 @@ def test_hooks_json_references_existing_executable_scripts() -> None:
         'rg "rm -rf /opt/stacks" scripts/',
         "ansible-playbook site.yml --check --diff",
         "scripts/run-playbook.sh all --check",
+        "gh --version",
+        "gh auth status",
+        "gh issue list",
+        "gh pr view 1",
     ],
 )
 def test_h1_allows_safe_commands(cmd: str) -> None:
@@ -104,6 +108,15 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         'ssh root@192.168.0.50 "qm destroy 103"',
         "echo $(rm -rf /opt/stacks)",
         "env FOO=1 sudo -u root git push --force-with-lease",
+        # GitHub-CLI-Governance-Bypässe (Agent darf keine PR-Labels/Rulesets manipulieren)
+        "gh pr edit 1 --add-label verified:critical",
+        "gh pr merge 1 --squash",
+        "gh pr review 1 --approve",
+        "gh api repos/data-koep/data-platform-iac/issues/1/labels -f labels[]=verified:critical",
+        "gh label create verified:critical --force",
+        "gh repo edit --visibility private",
+        "gh secret set DEMO",
+        'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
 )
 def test_h1_blocks_destructive_and_wrapped_commands(cmd: str) -> None:
@@ -157,6 +170,7 @@ def test_h2_allows_non_sensitive_reads_and_placeholder_writes() -> None:
         "secrets/gcp-de-platform.json",
         "creds/my-service-account-key.json",
         "certs/tls.key",
+        "/home/dko/.config/gh/hosts.yml",
     ],
 )
 def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
@@ -174,6 +188,10 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
         "grep POSTGRES_PASSWORD .env",
         'ssh deploy@192.168.0.103 "cat /opt/stacks/inkasso/.env"',
         "wc -l < .env",
+        "cat ~/.config/gh/hosts.yml",
+        "python3 -c \"print(open('/home/dko/.config/gh/hosts.yml').read())\"",
+        "gh auth token",
+        'bash -c "gh auth token"',
     ],
 )
 def test_h2_forces_ask_on_shell_secret_read_bypasses(cmd: str) -> None:

@@ -26,8 +26,9 @@ if str(_THIS_DIR) not in sys.path:
 import secret_patterns as sp  # noqa: E402 -- lokaler Hook-Import aus scripts/hooks
 
 _SSH_PATH_RE = re.compile(r"(?:^|/)\.ssh(?:/|$)", re.IGNORECASE)
+_GH_CONFIG_PATH_RE = re.compile(r"(?:^|/)\.config/gh(?:/|$)", re.IGNORECASE)
 _INLINE_PATH_CANDIDATE_RE = re.compile(
-    r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
+    r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|\.config/gh/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
 )
 _EXTRA_PLACEHOLDER_HINTS = (
     "test_",
@@ -142,6 +143,8 @@ def _sensitive_path_reason(path_str: str) -> str | None:
         return f"Sensibler Zugriff auf .env-Datei (`{norm}`)"
     if _SSH_PATH_RE.search(norm):
         return f"Sensibler Zugriff auf SSH-Verzeichnis (`{norm}`)"
+    if _GH_CONFIG_PATH_RE.search(norm):
+        return f"Sensibler Zugriff auf GitHub-CLI-Konfiguration (`{norm}`)"
     if sp.is_sensitive_keyfile(norm):
         return f"Sensibler Zugriff auf Schlüssel-/Credential-Datei (`{norm}`)"
     return None
@@ -324,6 +327,12 @@ def _inspect_run_command(command: str, depth: int = 0) -> str | None:
                 hit = _inspect_run_command(inner, depth + 1)
                 if hit:
                     return hit
+
+        if cmd0 == "gh":
+            non_flag = [t for t in tokens[1:] if not t.startswith("-")]
+            if len(non_flag) >= 2 and non_flag[0] == "auth" and non_flag[1] == "token":
+                return "Auslesen des GitHub-CLI-Tokens (`gh auth token`)"
+            continue
 
         if cmd0 in _GREP_CMDS:
             i = 1
