@@ -2,7 +2,7 @@
 name = "homelab-2-data-iac"
 version = "0.1.0"
 description = "Schmales Data-Engineering-Monorepo mit deterministischen Quality Gates (VM 103)"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = []
 
 [dependency-groups]
@@ -17,7 +17,7 @@ dev = [
 ]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 include = ["pyproject.toml", "scripts/**/*.py", "tests/**/*.py", "scripts/hooks/pre-commit"]
 
@@ -42,7 +42,7 @@ indent-style = "space"
 line-ending = "lf"
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
 strict = true
 warn_unreachable = true
 explicit_package_bases = true
