@@ -340,6 +340,45 @@ def _check_rm(tokens: list[str]) -> str | None:
     return None
 
 
+_GH_BLOCKED_TOP_CMDS = frozenset({"api", "label", "secret", "variable", "ruleset"})
+_GH_BLOCKED_SUBCMDS: dict[str, frozenset[str]] = {
+    "pr": frozenset({"edit", "merge", "review", "close", "reopen", "ready"}),
+    "issue": frozenset({"edit", "delete", "close", "reopen"}),
+    "repo": frozenset({"edit", "delete", "archive", "rename", "deploy-key"}),
+    "auth": frozenset({"login", "refresh", "setup-git", "token"}),
+}
+
+
+def _check_gh(tokens: list[str]) -> str | None:
+    """Schützt GitHub-Governance (PR-Labels, Merges, Rulesets, Secrets) vor stillem Agent-Bypass."""
+    pos_args: list[str] = []
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            pos_args.extend(tokens[i + 1 :])
+            break
+        if tok in {"-R", "--repo"} and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        pos_args.append(tok)
+        i += 1
+
+    if not pos_args:
+        return None
+    top = pos_args[0]
+    if top in _GH_BLOCKED_TOP_CMDS:
+        return f"GitHub-CLI-Governance-/API-Aktion (`gh {top}`)"
+    sub = pos_args[1] if len(pos_args) > 1 else ""
+    blocked_subs = _GH_BLOCKED_SUBCMDS.get(top)
+    if blocked_subs and sub in blocked_subs:
+        return f"GitHub-CLI-Governance-Aktion (`gh {top} {sub}`)"
+    return None
+
+
 def _check_run_playbook(tokens: list[str]) -> str | None:
     pb_idx: int | None = None
     for idx, tok in enumerate(tokens):
@@ -419,6 +458,11 @@ def _inspect_command(command: str, depth: int = 0) -> str | None:
 
         if cmd0 == "git":
             hit = _check_git(tokens)
+            if hit:
+                return hit
+
+        if cmd0 == "gh":
+            hit = _check_gh(tokens)
             if hit:
                 return hit
 
