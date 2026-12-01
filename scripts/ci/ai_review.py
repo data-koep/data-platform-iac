@@ -14,15 +14,22 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import risk_gate as rg
 
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-4-argon",
+)
+TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0)
 MAX_DIFF_CHARS = 60_000
 DIFF_EXCLUDED_FILES = frozenset({"uv.lock"})
 COMMENT_MARKER_PREFIX = "<!-- ai-cross-model-review:sha="
@@ -139,6 +146,70 @@ def call_gemini_api(*, api_key: str, model: str, user_prompt: str, timeout_s: in
     return extract_gemini_text(data)
 
 
+def resolve_model_candidates(raw_env: str) -> list[str]:
+    """Ermittelt geordnete Modell-Kandidaten (Repo-Variable zuerst, danach Default-Fallbacks)."""
+    explicit = [m.strip() for m in raw_env.split(",") if m.strip()]
+    ordered: list[str] = []
+    for candidate in [*explicit, *DEFAULT_GEMINI_MODELS]:
+        if candidate not in ordered:
+            ordered.append(candidate)
+    return ordered
+
+
+def _format_http_error(exc: urllib.error.HTTPError) -> str:
+    detail = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="ignore").strip()
+        if raw:
+            detail = " | " + " ".join(raw.split())[:300]
+    except OSError:
+        detail = ""
+    return f"HTTP {exc.code} {exc.reason}{detail}"
+
+
+def call_gemini_with_fallback(
+    *,
+    api_key: str,
+    models: Sequence[str],
+    user_prompt: str,
+    timeout_s: int = 90,
+    retry_delays: Sequence[float] = RETRY_DELAYS_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """Ruft Gemini mit Backoff-Retries und Modell-Fallback bei 503/429/404 auf."""
+    errors: list[str] = []
+    for model in models:
+        max_attempts = len(retry_delays) + 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                text = call_gemini_api(
+                    api_key=api_key,
+                    model=model,
+                    user_prompt=user_prompt,
+                    timeout_s=timeout_s,
+                )
+                return model, text
+            except urllib.error.HTTPError as exc:
+                msg = f"{model} (Versuch {attempt}/{max_attempts}): {_format_http_error(exc)}"
+                errors.append(msg)
+                sys.stderr.write(f"Warnung: {msg}\n")
+                if exc.code in TRANSIENT_HTTP_CODES and attempt < max_attempts:
+                    sleep_fn(retry_delays[attempt - 1])
+                    continue
+                if exc.code in TRANSIENT_HTTP_CODES or exc.code == 404:
+                    break
+                raise RuntimeError(msg) from exc
+            except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+                msg = f"{model} (Versuch {attempt}/{max_attempts}): {type(exc).__name__}: {exc}"
+                errors.append(msg)
+                sys.stderr.write(f"Warnung: {msg}\n")
+                if attempt < max_attempts:
+                    sleep_fn(retry_delays[attempt - 1])
+                    continue
+                break
+    raise RuntimeError("Alle Gemini-Modelle fehlgeschlagen: " + " ; ".join(errors))
+
+
 def format_review_comment(
     *,
     head_sha: str,
@@ -216,7 +287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write("GEMINI_API_KEY nicht gesetzt – Hinweis-Kommentar erzeugt.\n")
         return 0
 
-    model = os.environ.get("GEMINI_REVIEW_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    models = resolve_model_candidates(os.environ.get("GEMINI_REVIEW_MODEL", ""))
     pr_body = (
         args.pr_body_file.read_text(encoding="utf-8")
         if args.pr_body_file is not None and args.pr_body_file.is_file()
@@ -235,22 +306,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
-        review_text = call_gemini_api(api_key=api_key, model=model, user_prompt=prompt)
-    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-        sys.stderr.write(
-            f"Warnung: Gemini-API-Aufruf fehlgeschlagen ({type(exc).__name__}): {exc}\n"
+        used_model, review_text = call_gemini_with_fallback(
+            api_key=api_key,
+            models=models,
+            user_prompt=prompt,
         )
+    except RuntimeError as exc:
+        sys.stderr.write(f"Fehler: {exc}\n")
         return 1
 
     comment = format_review_comment(
         head_sha=args.head_sha,
         risk_level=risk_level,
-        model=model,
+        model=used_model,
         review_body=review_text,
         truncated=truncated,
     )
     args.output_file.write_text(comment, encoding="utf-8")
-    sys.stdout.write(f"Review erfolgreich erzeugt ({model}, Commit {args.head_sha[:10]}).\n")
+    sys.stdout.write(f"Review erfolgreich erzeugt ({used_model}, Commit {args.head_sha[:10]}).\n")
     return 0
 
 

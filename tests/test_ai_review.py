@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -144,6 +147,43 @@ def test_ai_review_generates_commit_bound_comment_with_mocked_gemini(
     body = out_file.read_text(encoding="utf-8")
     assert rg.has_current_ai_review(body, head_sha)
     assert "verified:high" in body
+
+
+def test_ai_review_retries_on_503_and_falls_back_to_next_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def flaky_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 90) -> str:
+        calls.append(model)
+        if model == "gemini-4-hydrogen":
+            raise HTTPError(
+                url="https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen",
+                code=503,
+                msg="Service Unavailable",
+                hdrs=Message(),
+                fp=BytesIO(b'{"error":{"message":"high demand"}}'),
+            )
+        return "## Standards\nOK"
+
+    monkeypatch.setattr(ar, "call_gemini_api", flaky_call)
+    used_model, text = ar.call_gemini_with_fallback(
+        api_key="test_dummy_key",
+        models=["gemini-4-hydrogen", "gemini-3.8-flash"],
+        user_prompt="prompt",
+        retry_delays=(1.0, 2.0),
+        sleep_fn=sleeps.append,
+    )
+    assert used_model == "gemini-3.8-flash"
+    assert text == "## Standards\nOK"
+    assert calls == [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+    ]
+    assert sleeps == [1.0, 2.0]
 
 
 def test_extract_gemini_text_valid_and_invalid() -> None:
