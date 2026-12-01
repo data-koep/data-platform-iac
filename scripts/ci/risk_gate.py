@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Deterministisches Pfad-basiertes Risk Gate für Pull Requests (ADR 0001).
+
+Klassifiziert geänderte Dateien objektiv in LOW / STANDARD / HIGH / CRITICAL
+und erzwingt bei HIGH / CRITICAL sowohl einen ausgefüllten Evidenz-Block im
+PR-Body als auch das zugehörige menschlich gesetzte GitHub-Label.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import posixpath
+import re
+import subprocess
+import sys
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+RiskLevel = Literal["LOW", "STANDARD", "HIGH", "CRITICAL"]
+
+_RISK_ORDER: dict[RiskLevel, int] = {
+    "LOW": 0,
+    "STANDARD": 1,
+    "HIGH": 2,
+    "CRITICAL": 3,
+}
+
+_CRITICAL_EXACT: frozenset[str] = frozenset(
+    {
+        "AGENTS.md",
+        ".github/CODEOWNERS",
+        "tests/test_agent_hooks.py",
+        "tests/test_repo_policies.py",
+    }
+)
+_CRITICAL_PREFIXES: tuple[str, ...] = (
+    ".github/workflows/",
+    "scripts/hooks/",
+    "scripts/ci/",
+    ".agents/",
+    "ansible/playbooks/00-proxmox",
+)
+
+_HIGH_EXACT: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "uv.lock",
+    }
+)
+_HIGH_PREFIXES: tuple[str, ...] = (
+    "dbt/",
+    "ansible/",
+    "dagu/",
+)
+_HIGH_BASENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),
+    re.compile(r"^dockerfile(?:\..+)?$", re.IGNORECASE),
+)
+
+_LOW_EXACT: frozenset[str] = frozenset(
+    {
+        ".gitignore",
+        ".yamllint.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+    }
+)
+_LOW_PREFIXES: tuple[str, ...] = (
+    "docs/",
+    ".github/ISSUE_TEMPLATE/",
+)
+
+_EVIDENCE_HEADING_RE = re.compile(r"(?im)^##\s+Verification\s*&\s*Review\s+Evidence\s*$")
+_NEXT_H2_RE = re.compile(r"(?m)^##\s+")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
+_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "tbd",
+        "todo",
+        "n/a",
+        "na",
+        "none",
+        "-",
+        "...",
+        "placeholder",
+    }
+)
+_MIN_EVIDENCE_CHARS = 15
+
+
+@dataclass(frozen=True)
+class GateResult:
+    risk_level: RiskLevel
+    passed: bool
+    required_label: str | None
+    reasons: tuple[str, ...]
+    matched_paths: dict[RiskLevel, tuple[str, ...]]
+
+
+def normalize_path(raw_path: str) -> str:
+    norm = raw_path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def classify_path(raw_path: str) -> RiskLevel:
+    """Ordnet einen Repo-relativen Pfad deterministisch einer Risikoklasse zu."""
+    path = normalize_path(raw_path)
+    base = posixpath.basename(path)
+
+    if path in _CRITICAL_EXACT or any(path.startswith(pref) for pref in _CRITICAL_PREFIXES):
+        return "CRITICAL"
+
+    if (
+        path in _HIGH_EXACT
+        or any(path.startswith(pref) for pref in _HIGH_PREFIXES)
+        or path.lower().endswith(".sql")
+        or any(pat.search(base) for pat in _HIGH_BASENAME_PATTERNS)
+    ):
+        return "HIGH"
+
+    if (
+        path in _LOW_EXACT
+        or any(path.startswith(pref) for pref in _LOW_PREFIXES)
+        or path.lower().endswith(".md")
+    ):
+        return "LOW"
+
+    return "STANDARD"
+
+
+def classify_paths(
+    paths: Sequence[str],
+) -> tuple[RiskLevel, dict[RiskLevel, tuple[str, ...]]]:
+    """Ermittelt die höchste Risikoklasse über alle geänderten Pfade."""
+    buckets: dict[RiskLevel, list[str]] = {
+        "LOW": [],
+        "STANDARD": [],
+        "HIGH": [],
+        "CRITICAL": [],
+    }
+    highest: RiskLevel = "LOW"
+    for raw in paths:
+        norm = normalize_path(raw)
+        if not norm:
+            continue
+        lvl = classify_path(norm)
+        buckets[lvl].append(norm)
+        if _RISK_ORDER[lvl] > _RISK_ORDER[highest]:
+            highest = lvl
+    frozen = {lvl: tuple(sorted(set(items))) for lvl, items in buckets.items()}
+    return highest, frozen
+
+
+def extract_evidence_section(pr_body: str) -> str:
+    """Extrahiert den Inhalt unter `## Verification & Review Evidence` ohne HTML-Kommentare."""
+    match = _EVIDENCE_HEADING_RE.search(pr_body)
+    if not match:
+        return ""
+    rest = pr_body[match.end() :]
+    next_h2 = _NEXT_H2_RE.search(rest)
+    section = rest[: next_h2.start()] if next_h2 else rest
+    return _HTML_COMMENT_RE.sub("", section)
+
+
+def has_filled_evidence(pr_body: str) -> bool:
+    """Prüft, ob der Evidenz-Abschnitt substantiellen Inhalt statt leerer Platzhalter enthält."""
+    section = extract_evidence_section(pr_body)
+    if not section.strip():
+        return False
+
+    meaningful_lines: list[str] = []
+    for raw_line in section.splitlines():
+        line = raw_line.strip()
+        if not line or _UNCHECKED_BOX_RE.match(line):
+            continue
+        # Entfernt reine Markdown-Bullet-/Label-Präfixe wie "- Cross-Model-Review:"
+        cleaned = re.sub(r"^[-*]\s*(?:\[[xX]\]\s*)?", "", line).strip()
+        if ":" in cleaned:
+            _, after_colon = cleaned.split(":", 1)
+            candidate = after_colon.strip().strip("`*_")
+        else:
+            candidate = cleaned.strip("`*_")
+        if not candidate or candidate.lower() in _PLACEHOLDER_VALUES:
+            continue
+        meaningful_lines.append(candidate)
+
+    total_chars = sum(len(line) for line in meaningful_lines)
+    return bool(meaningful_lines) and total_chars >= _MIN_EVIDENCE_CHARS
+
+
+def evaluate_pr(
+    changed_paths: Sequence[str],
+    pr_body: str,
+    labels: Iterable[str],
+) -> GateResult:
+    """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz und Labels."""
+    risk_level, matched = classify_paths(changed_paths)
+    label_set = {lbl.strip().lower() for lbl in labels if lbl.strip()}
+
+    if risk_level in {"LOW", "STANDARD"}:
+        return GateResult(
+            risk_level=risk_level,
+            passed=True,
+            required_label=None,
+            reasons=(f"Risikoklasse {risk_level}: deterministische CI-Checks genügen.",),
+            matched_paths=matched,
+        )
+
+    reasons: list[str] = []
+    if risk_level == "CRITICAL":
+        required_label = "verified:critical"
+        has_label = "verified:critical" in label_set
+    else:
+        required_label = "verified:high"
+        has_label = bool(label_set & {"verified:high", "verified:critical"})
+
+    if not has_label:
+        reasons.append(
+            f"Fehlendes menschliches Freigabe-Label `{required_label}` "
+            "(nach Cross-Model-Review im frischen Chat & Evidenzprüfung auf GitHub setzen)."
+        )
+
+    if not has_filled_evidence(pr_body):
+        reasons.append(
+            "Abschnitt `## Verification & Review Evidence` im PR-Body fehlt oder enthält "
+            "noch keine konkrete Nachweis-Evidenz (Cross-Model-Review / Real-Scope-Output)."
+        )
+
+    return GateResult(
+        risk_level=risk_level,
+        passed=not reasons,
+        required_label=required_label,
+        reasons=tuple(reasons)
+        if reasons
+        else (f"Risikoklasse {risk_level}: Label `{required_label}` und Evidenz-Block vorhanden.",),
+        matched_paths=matched,
+    )
+
+
+def _git_changed_files(base_ref: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def format_summary(result: GateResult) -> str:
+    status = "PASS" if result.passed else "FAIL"
+    lines = [
+        f"### Risk Gate: `{result.risk_level}` — **{status}**",
+        "",
+    ]
+    for lvl in ("CRITICAL", "HIGH", "STANDARD", "LOW"):
+        typed_lvl: RiskLevel = lvl
+        items = result.matched_paths[typed_lvl]
+        if items:
+            preview = ", ".join(f"`{p}`" for p in items[:10])
+            suffix = f" (+{len(items) - 10} weitere)" if len(items) > 10 else ""
+            lines.append(f"- **{lvl} ({len(items)}):** {preview}{suffix}")
+    lines.append("")
+    for reason in result.reasons:
+        lines.append(f"- {reason}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Pfadbasiertes PR Risk Gate (ADR 0001)")
+    parser.add_argument(
+        "--base-ref",
+        default="origin/main",
+        help="Git-Referenz für den Diff (Standard: origin/main)",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Explizite Liste geänderter Pfade (überschreibt git diff)",
+    )
+    parser.add_argument(
+        "--pr-body-file",
+        type=Path,
+        default=None,
+        help="Pfad zu Datei mit dem PR-Body (Fallback: Env PR_BODY)",
+    )
+    parser.add_argument(
+        "--labels",
+        default=None,
+        help="Komma-getrennte PR-Labels (Fallback: Env PR_LABELS)",
+    )
+    args = parser.parse_args(argv)
+
+    changed = list(args.files) if args.files is not None else _git_changed_files(args.base_ref)
+    if args.pr_body_file is not None:
+        pr_body = args.pr_body_file.read_text(encoding="utf-8")
+    else:
+        pr_body = os.environ.get("PR_BODY", "")
+
+    raw_labels = args.labels if args.labels is not None else os.environ.get("PR_LABELS", "")
+    labels = [lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()]
+
+    result = evaluate_pr(changed, pr_body, labels)
+    summary = format_summary(result)
+    sys.stdout.write(summary)
+
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with Path(step_summary).open("a", encoding="utf-8") as fh:
+            fh.write(summary)
+
+    return 0 if result.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

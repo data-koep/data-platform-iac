@@ -1,0 +1,183 @@
+name: Quality Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: quality-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Quality Checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked dev toolchain
+        run: uv sync --locked
+
+      - name: Secret- & Sensible-Dateien-Check
+        run: |
+          uv run python - <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/hooks")
+          import secret_patterns as sp
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors: list[str] = []
+          for rel in tracked:
+              if sp.is_env_filename(rel) or sp.is_sensitive_keyfile(rel):
+                  errors.append(f"Sensible Datei im Repo: {rel}")
+                  continue
+              raw = Path(rel).read_bytes()
+              if b"\x00" in raw or rel == "tests/test_agent_hooks.py":
+                  continue
+              errors.extend(
+                  sp.scan_text_for_secrets(raw.decode("utf-8", errors="ignore"), filename=rel)
+              )
+          if errors:
+              print(
+                  "Secret-Check fehlgeschlagen:\n" + "\n".join(f"  - {e}" for e in errors),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Secret-Check OK ({len(tracked)} Dateien geprüft).")
+          PY
+
+      - name: Ruff Lint
+        run: uv run ruff check
+
+      - name: Ruff Format Check
+        run: uv run ruff format --check
+
+      - name: Mypy Strict Type Check
+        run: uv run mypy scripts tests
+
+      - name: YAML Lint
+        run: uv run yamllint -c .yamllint.yml .
+
+      - name: ShellCheck (falls Shell-Skripte vorhanden)
+        run: |
+          mapfile -t sh_files < <(git ls-files '*.sh')
+          if (( ${#sh_files[@]} > 0 )); then
+            shellcheck "${sh_files[@]}"
+          else
+            echo "Keine .sh-Dateien vorhanden – ShellCheck aktiv ab erstem Skript."
+          fi
+
+      - name: Dependency Vulnerability Audit (pip-audit)
+        run: uv run pip-audit --strict
+
+      - name: Pytest (Hooks, Policies & Negativtests)
+        run: uv run pytest
+
+  gitleaks:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  reset-verified-labels:
+    name: Reset Stale Verified Labels on Push
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'synchronize' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove verified:high / verified:critical after new commits
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+              owner,
+              repo,
+              issue_number,
+            });
+            for (const lbl of labels) {
+              if (lbl.name === "verified:high" || lbl.name === "verified:critical") {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number,
+                  name: lbl.name,
+                });
+                core.info(`Removed stale label '${lbl.name}' after new commit push.`);
+              }
+            }
+
+  risk-gate:
+    name: Risk Gate (Path-Based Enforcement)
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      (needs.reset-verified-labels.result == 'success' ||
+       needs.reset-verified-labels.result == 'skipped')
+    needs: [reset-verified-labels]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Fetch live PR metadata (body & current labels)
+        id: pr_meta
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const fs = require("node:fs");
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            const labels = pr.labels.map((l) => l.name).join(",");
+            fs.writeFileSync("/tmp/pr_body.md", pr.body || "", "utf8");
+            core.setOutput("labels", labels);
+
+      - name: Evaluate Risk Gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ steps.pr_meta.outputs.labels }}
+        run: |
+          python3 scripts/ci/risk_gate.py \
+            --base-ref "$BASE_SHA" \
+            --pr-body-file /tmp/pr_body.md \
+            --labels "$PR_LABELS"

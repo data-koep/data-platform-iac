@@ -1,0 +1,35 @@
+# Secrets & Cloud-Credentials – niemals committen
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+id_*
+!id_*.pub.example
+**/secrets.yml
+.git-credentials
+*.vault
+*service-account*.json
+*credentials*.json
+gcp-*.json
+
+# Laufzeit, Caches & lokale Artefakte
+.ansible/
+*.retry
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+*.duckdb
+*.duckdb.wal
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+
+# Abgeleitete lokale Übersichten (keine Wahrheitsquelle)
+floorplan/
+.archify/
+.genesis/
+.ua/

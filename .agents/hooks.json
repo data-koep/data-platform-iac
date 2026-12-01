@@ -1,0 +1,30 @@
+{
+  "guard-irreversible": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../scripts/hooks/guard_irreversible.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "guard-secrets": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|view_file|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../scripts/hooks/guard_secrets.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,211 @@
+"""Adversarial- & Negativtests für Antigravity PreToolUse-Hooks (H1/H2) und secret_patterns.
+
+Alle Secret-Fixtures werden dynamisch zur Laufzeit zusammengesetzt, damit auch externe
+Scanner wie `gitleaks` ohne Ausnahmelisten (`.gitleaksignore`) sauber grün bleiben.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import secret_patterns as sp
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AGENTS_DIR = REPO_ROOT / ".agents"
+H1_SCRIPT = REPO_ROOT / "scripts" / "hooks" / "guard_irreversible.py"
+H2_SCRIPT = REPO_ROOT / "scripts" / "hooks" / "guard_secrets.py"
+
+
+def _run_hook(script: Path, payload: dict[str, Any] | str) -> dict[str, Any]:
+    raw_input = payload if isinstance(payload, str) else json.dumps(payload)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        input=raw_input,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed: dict[str, Any] = json.loads(proc.stdout.strip())
+    assert "decision" in parsed, f"Hook-Antwort ohne Pflichtfeld decision: {parsed}"
+    return parsed
+
+
+def _tool_payload(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {"toolCall": {"name": name, "args": args}}
+
+
+# ---------------- .agents/hooks.json Vertrag ---------------- #
+
+
+def test_hooks_json_references_existing_executable_scripts() -> None:
+    hooks_file = AGENTS_DIR / "hooks.json"
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert "guard-irreversible" in data
+    assert "guard-secrets" in data
+
+    for hook_name, cfg in data.items():
+        for entry in cfg.get("PreToolUse", []):
+            for handler in entry.get("hooks", []):
+                parts = handler["command"].split()
+                script_rel = parts[-1]
+                resolved = (AGENTS_DIR / script_rel).resolve()
+                assert resolved.is_file(), (
+                    f"Hook {hook_name} zeigt auf fehlendes Skript: {resolved}"
+                )
+                assert os.access(resolved, os.X_OK), f"Hook-Skript nicht ausführbar: {resolved}"
+
+
+# ---------------- H1: guard_irreversible.py ---------------- #
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git status",
+        "uv run pytest -q",
+        "docker compose ps",
+        'git log --grep="DROP TABLE"',
+        'rg "rm -rf /opt/stacks" scripts/',
+        "ansible-playbook site.yml --check --diff",
+        "scripts/run-playbook.sh all --check",
+    ],
+)
+def test_h1_allows_safe_commands(cmd: str) -> None:
+    res = _run_hook(H1_SCRIPT, _tool_payload("run_command", {"CommandLine": cmd}))
+    assert res["decision"] == "allow"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "docker compose down -v",
+        "docker compose -f stacks/inkasso/compose.yml down --volumes",
+        "docker volume rm inkasso_pgdata",
+        "docker system prune -af",
+        "git push --force origin main",
+        "git push -f origin feature/x",
+        "git reset --hard HEAD~1",
+        "rm -rf /opt/stacks/inkasso",
+        "sudo rm -rf /var/lib/postgresql",
+        "qm rollback 103 s01_fresh",
+        "qm destroy 103 --purge",
+        'psql -c "DROP TABLE inkasso.akten;"',
+        'psql -c "TRUNCATE TABLE inkasso.zahlungen;"',
+        "scripts/run-playbook.sh all",
+        # Adversarial Wrapper / Bypass-Versuche
+        'bash -c "docker compose down -v"',
+        'ssh root@192.168.0.50 "qm destroy 103"',
+        "echo $(rm -rf /opt/stacks)",
+        "env FOO=1 sudo -u root git push --force-with-lease",
+    ],
+)
+def test_h1_blocks_destructive_and_wrapped_commands(cmd: str) -> None:
+    res = _run_hook(H1_SCRIPT, _tool_payload("run_command", {"CommandLine": cmd}))
+    assert res["decision"] == "force_ask", f"Erwartet force_ask für: {cmd}, erhielt {res}"
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        "",
+        "{invalid json",
+        "{}",
+        json.dumps({"toolCall": {"name": "run_command", "args": {}}}),
+    ],
+)
+def test_h1_fails_safe_on_malformed_payload(bad_payload: str) -> None:
+    res = _run_hook(H1_SCRIPT, bad_payload)
+    assert res["decision"] == "force_ask"
+
+
+# ---------------- H2: guard_secrets.py ---------------- #
+
+
+def test_h2_allows_non_sensitive_reads_and_placeholder_writes() -> None:
+    read_ok = _run_hook(H2_SCRIPT, _tool_payload("read_file", {"Path": "AGENTS.md"}))
+    assert read_ok["decision"] == "allow"
+
+    env_example_ok = _run_hook(H2_SCRIPT, _tool_payload("read_file", {"Path": ".env.example"}))
+    assert env_example_ok["decision"] == "allow"
+
+    placeholder_write = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "write_file",
+            {
+                "Path": "docs/example.md",
+                "Content": 'api_key = "CHANGE_ME_LOCAL_PLACEHOLDER_123456"',
+            },
+        ),
+    )
+    assert placeholder_write["decision"] == "allow"
+
+
+@pytest.mark.parametrize(
+    "sensitive_path",
+    [
+        ".env",
+        "stacks/inkasso/.env.prod",
+        "/home/dko/.ssh/id_ed25519",
+        "secrets/gcp-de-platform.json",
+        "creds/my-service-account-key.json",
+        "certs/tls.key",
+    ],
+)
+def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
+    res = _run_hook(H2_SCRIPT, _tool_payload("read_file", {"Path": sensitive_path}))
+    assert res["decision"] == "force_ask", f"Erwartet force_ask für {sensitive_path}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat .env",
+        "head -n 5 stacks/inkasso/.env",
+        'bash -c "cat ~/.ssh/id_rsa"',
+        "python3 -c \"print(open('.env').read())\"",
+        "grep POSTGRES_PASSWORD .env",
+        'ssh deploy@192.168.0.103 "cat /opt/stacks/inkasso/.env"',
+        "wc -l < .env",
+    ],
+)
+def test_h2_forces_ask_on_shell_secret_read_bypasses(cmd: str) -> None:
+    res = _run_hook(H2_SCRIPT, _tool_payload("run_command", {"CommandLine": cmd}))
+    assert res["decision"] == "force_ask", f"Erwartet force_ask für: {cmd}"
+
+
+def _synthetic_secrets() -> list[tuple[str, str]]:
+    """Erzeugt synthetische Secret-Muster erst zur Laufzeit (kein Literal-Match für gitleaks)."""
+    return [
+        ("github_pat", "token = " + '"' + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2" + '"'),
+        ("github_fg_pat", "tok=" + "github_pat_" + "AbCdEfGhIjKlMnOpQrStUvWxYz"),
+        ("anthropic_key", "key=" + "sk-" + "ant-" + "api03-ZxYwVuTsRqPoNmLkJiHg"),
+        ("gcp_api_key", "gcp=" + "AI" + "za" + "SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"),
+        ("gcp_sa_json", '{"' + 'type": "service_' + 'account", "project_id": "demo"}'),
+        ("private_key", "-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----\nAAAA"),
+        ("hardcoded_pw", 'password = "' + "Sup3rS3cretPr0dPassw0rd99!" + '"'),
+    ]
+
+
+@pytest.mark.parametrize(("label", "secret_content"), _synthetic_secrets())
+def test_h2_denies_secret_writes_into_repo_files(label: str, secret_content: str) -> None:
+    res = _run_hook(
+        H2_SCRIPT,
+        _tool_payload("write_file", {"Path": "scripts/demo.py", "Content": secret_content}),
+    )
+    assert res["decision"] == "deny", f"Secret-Muster '{label}' wurde nicht blockiert: {res}"
+
+    hits = sp.scan_text_for_secrets(secret_content, filename="scripts/demo.py")
+    assert hits, f"secret_patterns.py hat '{label}' nicht erkannt"
+
+
+def test_h2_fails_safe_on_malformed_payload() -> None:
+    res = _run_hook(H2_SCRIPT, "not-json")
+    assert res["decision"] == "force_ask"

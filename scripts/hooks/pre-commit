@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Lokaler Git pre-commit Hook für homelab-2-data-iac (ADR 0001).
+
+Prüft gestagte Dateien deterministisch über das gepinnte uv-Tooling:
+1. Blockiert gestagte `.env`/`.env.*` sowie GCP-/Key-Dateien (außer `*.example`).
+2. Scannt gestagte Textdateien via `scripts/hooks/secret_patterns.py`.
+3. Führt `ruff check`, `ruff format --check` und `mypy` auf gestagten Python-Dateien aus.
+4. Führt `yamllint` auf gestagten YAML-Dateien aus.
+5. Prüft XML-Wohlgeformtheit auf gestagten `*.drawio`-Dateien.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _THIS_DIR.parent.parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import secret_patterns as sp  # noqa: E402 -- lokaler Hook-Import aus scripts/hooks
+
+SECRET_SCAN_EXEMPT_FILES = frozenset(
+    {
+        "tests/test_agent_hooks.py",
+    }
+)
+
+
+def _staged_files() -> list[str]:
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        capture_output=True,
+        check=True,
+    )
+    return [p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p]
+
+
+def _staged_bytes(rel_path: str) -> bytes:
+    proc = subprocess.run(
+        ["git", "show", f":{rel_path}"],
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _unstaged_modified() -> set[str]:
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", "-z"],
+        capture_output=True,
+        check=True,
+    )
+    return {p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p}
+
+
+def _find_tool_cmd(tool_name: str) -> list[str] | None:
+    venv_bin = _REPO_ROOT / ".venv" / "bin" / tool_name
+    if venv_bin.is_file():
+        return [str(venv_bin)]
+    uv_bin = shutil.which("uv") or (
+        str(Path.home() / ".local" / "bin" / "uv")
+        if (Path.home() / ".local" / "bin" / "uv").is_file()
+        else None
+    )
+    if uv_bin:
+        return [uv_bin, "run", "--locked", tool_name]
+    direct = shutil.which(tool_name)
+    if direct:
+        return [direct]
+    return None
+
+
+def _is_python_target(norm_path: str) -> bool:
+    return norm_path.endswith(".py") or norm_path == "scripts/hooks/pre-commit"
+
+
+def _is_yaml_target(norm_path: str) -> bool:
+    return norm_path.endswith((".yml", ".yaml"))
+
+
+def _check_python_files(py_files: list[str], errors: list[str]) -> None:
+    ruff_cmd = _find_tool_cmd("ruff")
+    if ruff_cmd is None:
+        errors.append("[ruff] Nicht gefunden – bitte `uv sync --locked` ausführen.")
+        return
+
+    dirty = _unstaged_modified()
+    direct_py = [p for p in py_files if p not in dirty and os.path.isfile(p)]
+    stdin_py = [p for p in py_files if p not in direct_py]
+
+    if direct_py:
+        proc = subprocess.run(
+            [*ruff_cmd, "check", *direct_py],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stdout + proc.stderr).strip()
+            errors.append(f"[ruff check] Lint-Fehler:\n{detail}")
+
+        fmt = subprocess.run(
+            [*ruff_cmd, "format", "--check", *direct_py],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if fmt.returncode != 0:
+            detail = (fmt.stdout + fmt.stderr).strip()
+            errors.append(
+                f"[ruff format] Format-Fehler (beheben mit `uv run ruff format`):\n{detail}"
+            )
+
+    for rel in stdin_py:
+        raw = _staged_bytes(rel)
+        text = raw.decode("utf-8", errors="ignore")
+        proc = subprocess.run(
+            [*ruff_cmd, "check", "--stdin-filename", rel, "-"],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stdout + proc.stderr).strip()
+            errors.append(f"[ruff check] Lint-Fehler in gestagtem Blob {rel}:\n{detail}")
+
+        fmt = subprocess.run(
+            [*ruff_cmd, "format", "--check", "--stdin-filename", rel, "-"],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if fmt.returncode != 0:
+            detail = (fmt.stdout + fmt.stderr).strip()
+            errors.append(f"[ruff format] Format-Fehler in gestagtem Blob {rel}:\n{detail}")
+
+    mypy_targets = [p for p in direct_py if p.endswith(".py")]
+    if mypy_targets:
+        mypy_cmd = _find_tool_cmd("mypy")
+        if mypy_cmd is None:
+            errors.append("[mypy] Nicht gefunden – bitte `uv sync --locked` ausführen.")
+        else:
+            proc = subprocess.run(
+                [*mypy_cmd, *mypy_targets],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stdout + proc.stderr).strip()
+                errors.append(f"[mypy] Typfehler:\n{detail}")
+
+
+def _check_yaml_files(yaml_files: list[str], errors: list[str]) -> None:
+    yamllint_cmd = _find_tool_cmd("yamllint")
+    if yamllint_cmd is None:
+        errors.append("[yamllint] Nicht gefunden – bitte `uv sync --locked` ausführen.")
+        return
+
+    existing = [p for p in yaml_files if os.path.isfile(p)]
+    if not existing:
+        return
+    proc = subprocess.run(
+        [*yamllint_cmd, "-c", str(_REPO_ROOT / ".yamllint.yml"), *existing],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()
+        errors.append(f"[yamllint] YAML-Fehler:\n{detail}")
+
+
+def main() -> int:
+    staged = _staged_files()
+    if not staged:
+        return 0
+
+    errors: list[str] = []
+    py_files: list[str] = []
+    yaml_files: list[str] = []
+    drawio_files: list[str] = []
+
+    for rel in staged:
+        norm = rel.replace("\\", "/")
+
+        if sp.is_env_filename(norm) or sp.is_sensitive_keyfile(norm):
+            errors.append(f"[Secret-File-Block] Sensible Datei darf nicht committed werden: {norm}")
+            continue
+
+        raw = _staged_bytes(rel)
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+
+        if norm not in SECRET_SCAN_EXEMPT_FILES:
+            for hit in sp.scan_text_for_secrets(text, filename=norm):
+                errors.append(f"[Secret-Scan] Verdachtsfund in {hit}")
+
+        if _is_python_target(norm):
+            py_files.append(rel)
+        elif _is_yaml_target(norm):
+            yaml_files.append(rel)
+        elif norm.endswith(".drawio"):
+            drawio_files.append(rel)
+
+    if py_files:
+        _check_python_files(py_files, errors)
+
+    if yaml_files:
+        _check_yaml_files(yaml_files, errors)
+
+    for rel in drawio_files:
+        raw = _staged_bytes(rel)
+        try:
+            ET.fromstring(raw)
+        except ET.ParseError as exc:
+            errors.append(f"[drawio-XML] Ungültiges XML in {rel}: {exc}")
+
+    if errors:
+        sys.stderr.write("pre-commit abgebrochen:\n")
+        for err in errors:
+            sys.stderr.write(f"  - {err}\n")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+name: Ideen-Inbox (72h Abkühlung)
+description: Schneller Parkplatz für Ideen von unterwegs – landet nicht direkt in In Progress.
+title: "[Inbox] "
+labels: ["inbox"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idee (kurz & roh)
+      placeholder: Was ist dir eingefallen und welches Problem löst es?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Baustein-Zuordnung (Scope-Deckel ADR 0001)
+      options:
+        - Inkasso-OLTP & 30-Jahres-Makro-Simulator
+        - Dagu-Orchestrierung
+        - DuckDB / Parquet / dbt Core
+        - Ansible / Anti-Drift / Tailscale
+        - GitHub CI / Quality Gates / Harness-Eval
+        - Stufe-3-Spike (Iceberg / GCS / BigQuery Always-Free)
+        - Geparkte DE-Zukunftsidee (erst nach 5-Bausteine-Kern, z. B. CDC / ML / Dashboard / RAG)
+        - Spielwiese (gehört eher in homelab-iac)
+    validations:
+      required: true

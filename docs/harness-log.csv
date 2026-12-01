@@ -1,0 +1,2 @@
+date,issue,pr,risk_level,category,mode,model,harness_sha,gate_catches,human_interventions,outcome,note
+2026-12-01,bootstrap,n/a,CRITICAL,governance,pair,Gemini,initial,none,0,aligned,"ADR 0001 finalized via /grill-me; Stage-0 quality gates defined"

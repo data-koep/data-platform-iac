@@ -1,0 +1,53 @@
+[project]
+name = "homelab-2-data-iac"
+version = "0.1.0"
+description = "Schmales Data-Engineering-Monorepo mit deterministischen Quality Gates (VM 103)"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mypy>=1.15.0",
+  "pip-audit>=2.9.0",
+  "pytest>=8.3.0",
+  "pyyaml>=6.0.2",
+  "ruff>=0.11.0",
+  "types-pyyaml>=6.0.12",
+  "yamllint>=1.37.0",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+include = ["pyproject.toml", "scripts/**/*.py", "tests/**/*.py", "scripts/hooks/pre-commit"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["secret_patterns", "risk_gate"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pytest assertions und Hook-Subprocess-Aufrufe gegen lokale Repo-Skripte
+"tests/**/*.py" = ["S101", "S603", "S607"]
+# Lokaler Git-Hook ruft fest kodierte git/uv-Kommandos ohne Shell auf und parst gestagtes .drawio-XML
+"scripts/hooks/pre-commit" = ["S314", "S603", "S607"]
+# CI-Risk-Gate ruft fest kodiertes git diff ohne Shell auf
+"scripts/ci/risk_gate.py" = ["S603", "S607"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+explicit_package_bases = true
+mypy_path = ["scripts/hooks", "scripts/ci"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts/hooks", "scripts/ci"]
+addopts = "-ra --strict-markers"
