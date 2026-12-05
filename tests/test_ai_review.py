@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -193,9 +194,9 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
             "- Critical/High Findings: 0\n\n"
             "## Spec & Scope\n"
             "**Critical/High Findings:** 0\n\n"
-            "## Verdict\n"
-            "**Critical/High Findings:** 0\n"
-            "Alles vollständig abgedeckt."
+            "### Verdict\n"
+            "1. Critical/High Findings: 0\n"
+            "- Konkreter Hinweis: Prüfe SQL-Rollen in `03_inkasso_roles.sql:14`."
         )
 
     monkeypatch.setattr(ar, "call_gemini_api", fake_call)
@@ -222,10 +223,28 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
     assert "Critical/High Findings: 0" not in body
     assert "**Critical/High Findings:** 0" not in body
     assert "- Critical/High Findings: 0" not in body
-    assert "Alles vollständig abgedeckt." not in body
-    assert "Critical/High Findings: UNVOLLSTÄNDIG" in body
+    assert "1. Critical/High Findings: 0" not in body
+    assert "UNVOLLSTÄNDIG (Diff gekürzt" in body
+    # Konkrete Prüfhinweise/Befunde im Verdict-Abschnitt müssen erhalten bleiben
+    assert "03_inkasso_roles.sql:14" in body
     # Negativtest: Gekürztes Teil-Review darf vom Risk Gate NICHT als vollständiges Review zählen
     assert rg.has_current_ai_review(body, head_sha) is False
+
+    # Zweiter Fall: Konkreter High-Befund im ## Verdict darf bei Teil-Review nicht gelöscht werden
+    high_comment = ar.format_review_comment(
+        head_sha=head_sha,
+        risk_level="CRITICAL",
+        model="gemini-4-hydrogen",
+        review_body=(
+            "## Standards\nOK\n\n## Verdict\n"
+            "Critical/High Findings: 1\n"
+            "- HIGH: Ungeprüfter Shell-Befehl in scripts/ci/x.py:42"
+        ),
+        truncated=True,
+    )
+    assert "Critical/High Findings: 1" in high_comment
+    assert "HIGH: Ungeprüfter Shell-Befehl in scripts/ci/x.py:42" in high_comment
+    assert rg.has_current_ai_review(high_comment, head_sha) is False
 
 
 def test_ai_review_retries_on_503_and_falls_back_to_next_model(
@@ -366,7 +385,7 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def fake_git(args: list[str]) -> str:
+    def fake_git(args: list[str], *, cwd: str | None = None) -> str:
         if args[:2] == ["remote", "get-url"]:
             return "git@github.com:data-koep/data-platform-iac.git"
         if args[:2] == ["rev-parse", "--abbrev-ref"]:
@@ -375,7 +394,31 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
 
     monkeypatch.setattr(pl, "_git_stdout", fake_git)
 
-    # Negativtest: --closes bei ansible/ oder stacks/ MUSS vom CLI abgelehnt werden
+    # Negativtest 1: Kein --files-Bypass-Flag im CLI erlaubt
+    with pytest.raises(SystemExit) as bypass_exc:
+        pl.main(
+            [
+                "--title",
+                "t",
+                "--summary",
+                "s",
+                "--verification",
+                "v",
+                "--issue",
+                "3",
+                "--closes",
+                "--files",
+            ]
+        )
+    assert bypass_exc.value.code == 2
+    capsys.readouterr()
+
+    # Negativtest 2: --closes bei ansible/ oder stacks/ MUSS vom CLI abgelehnt werden
+    monkeypatch.setattr(
+        pl,
+        "git_changed_files",
+        lambda _base, *, cwd=None: ["ansible/roles/inkasso/tasks/main.yml"],
+    )
     with pytest.raises(SystemExit) as exc_info:
         pl.main(
             [
@@ -388,14 +431,17 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
                 "--issue",
                 "3",
                 "--closes",
-                "--files",
-                "ansible/roles/inkasso/tasks/main.yml",
             ]
         )
     assert exc_info.value.code == 2
     assert "--closes" in capsys.readouterr().err
 
     # Positivtest: --closes bei reiner Doku-Änderung ist zulässig
+    monkeypatch.setattr(
+        pl,
+        "git_changed_files",
+        lambda _base, *, cwd=None: ["docs/learning-log.md"],
+    )
     rc = pl.main(
         [
             "--title",
@@ -407,13 +453,38 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
             "--issue",
             "3",
             "--closes",
-            "--files",
-            "docs/learning-log.md",
         ]
     )
     assert rc == 0
     out_url = capsys.readouterr().out.strip()
     assert "Closes #3" in parse_qs(urlparse(out_url).query)["body"][0]
+
+
+def test_pr_link_git_changed_files_catches_renames_and_umlauts(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "ansible").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "ansible" / "tasks.yml").write_text("---\n", encoding="utf-8")
+
+    def run_git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    run_git("init", "-q", "-b", "main")
+    run_git("config", "user.email", "ci@example.invalid")
+    run_git("config", "user.name", "CI Test")
+    run_git("add", ".")
+    run_git("commit", "-q", "-m", "init")
+
+    run_git("checkout", "-q", "-b", "feat/move-and-umlaut")
+    run_git("mv", "ansible/tasks.yml", "docs/tasks.yml")
+    (repo / "ansible" / "überblick.yml").write_text("---\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-q", "-m", "move ansible file and add umlaut file")
+
+    changed = pl.git_changed_files("main", cwd=str(repo))
+    deploy_hits = pl.find_vm103_deploy_paths(changed)
+    assert "ansible/tasks.yml" in deploy_hits
+    assert "ansible/überblick.yml" in deploy_hits
 
 
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:

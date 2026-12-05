@@ -108,9 +108,21 @@ def build_compare_url(
     return f"https://github.com/{repo}/compare/{base_branch}...{head_branch}?{query}"
 
 
-def _git_stdout(args: Sequence[str]) -> str:
-    proc = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+def _git_stdout(args: Sequence[str], *, cwd: str | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
     return proc.stdout.strip()
+
+
+def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
+    """Liefert alle geänderten Pfade unverändert (ohne Rename-Verkürzung und ohne Quoting)."""
+    proc = subprocess.run(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_ref}...HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -130,23 +142,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Zusammenarbeits-Modus",
     )
     parser.add_argument("--base", default="main", help="Ziel-Branch (Standard: main)")
-    parser.add_argument("--files", nargs="*", default=None, help="Explizite Dateiliste (Tests)")
     args = parser.parse_args(argv)
 
     remote_url = _git_stdout(["remote", "get-url", "origin"])
     repo = parse_github_repo(remote_url)
     branch = _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"])
-    changed = (
-        list(args.files)
-        if args.files is not None
-        else [
-            line.strip()
-            for line in _git_stdout(
-                ["diff", "--name-only", f"origin/{args.base}...HEAD"]
-            ).splitlines()
-            if line.strip()
-        ]
-    )
+    changed = git_changed_files(f"origin/{args.base}")
     if args.closes:
         deploy_hits = find_vm103_deploy_paths(changed)
         if deploy_hits:
