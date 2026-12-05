@@ -320,14 +320,24 @@ def evaluate_pr(
     )
 
 
-def _git_changed_files(base_ref: str) -> list[str]:
+def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
+    """Liefert alle geänderten Repo-Pfade unverändert (--no-renames, --no-relative, NUL)."""
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        [
+            "git",
+            "diff",
+            "--no-renames",
+            "--no-relative",
+            "--name-only",
+            "-z",
+            f"{base_ref}...HEAD",
+        ],
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=True,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def format_summary(result: GateResult) -> str:
@@ -388,7 +398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    changed = list(args.files) if args.files is not None else _git_changed_files(args.base_ref)
+    changed = list(args.files) if args.files is not None else git_changed_files(args.base_ref)
     if args.pr_body_file is not None:
         pr_body = args.pr_body_file.read_text(encoding="utf-8")
     else:

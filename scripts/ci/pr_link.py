@@ -114,15 +114,8 @@ def _git_stdout(args: Sequence[str], *, cwd: str | None = None) -> str:
 
 
 def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
-    """Liefert alle geänderten Pfade unverändert (ohne Rename-Verkürzung und ohne Quoting)."""
-    proc = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_ref}...HEAD"],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return [path for path in proc.stdout.split("\0") if path]
+    """Delegiert an die zentrale NUL-getrennte Git-Pfaderfassung aus risk_gate."""
+    return rg.git_changed_files(base_ref, cwd=cwd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

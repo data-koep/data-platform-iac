@@ -175,7 +175,7 @@ def test_ai_review_generates_commit_bound_comment_with_mocked_gemini(
     assert "verified:high" in body
 
 
-def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_negative(
+def test_ai_review_truncated_diff_skips_llm_fail_closed_and_is_rejected_by_risk_gate_negative(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -185,21 +185,10 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
     monkeypatch.setenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
     monkeypatch.setattr(ar, "collect_filtered_diff", lambda _base: ("+big diff ... gekürzt", True))
 
-    captured: dict[str, Any] = {}
+    def forbidden_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
+        raise AssertionError("Bei gekürztem Diff darf kein unvollständiger LLM-Aufruf erfolgen.")
 
-    def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
-        captured["prompt"] = user_prompt
-        return (
-            "## Standards\n"
-            "- Critical/High Findings: 0\n\n"
-            "## Spec & Scope\n"
-            "**Critical/High Findings:** 0\n\n"
-            "### Verdict\n"
-            "1. Critical/High Findings: 0\n"
-            "- Konkreter Hinweis: Prüfe SQL-Rollen in `03_inkasso_roles.sql:14`."
-        )
-
-    monkeypatch.setattr(ar, "call_gemini_api", fake_call)
+    monkeypatch.setattr(ar, "call_gemini_api", forbidden_call)
 
     rc = ar.main(
         [
@@ -216,35 +205,13 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
         ]
     )
     assert rc == 0
-    assert "gekürzt" in captured["prompt"]
     body = out_file.read_text(encoding="utf-8")
-    assert "TEIL-REVIEW" in body
+    assert "TEIL-REVIEW ABGEBROCHEN" in body
     assert "coverage=partial" in body
+    assert "Critical/High Findings: UNVOLLSTÄNDIG" in body
     assert "Critical/High Findings: 0" not in body
-    assert "**Critical/High Findings:** 0" not in body
-    assert "- Critical/High Findings: 0" not in body
-    assert "1. Critical/High Findings: 0" not in body
-    assert "UNVOLLSTÄNDIG (Diff gekürzt" in body
-    # Konkrete Prüfhinweise/Befunde im Verdict-Abschnitt müssen erhalten bleiben
-    assert "03_inkasso_roles.sql:14" in body
-    # Negativtest: Gekürztes Teil-Review darf vom Risk Gate NICHT als vollständiges Review zählen
+    # Negativtest: Abgebrochenes Teil-Review darf vom Risk Gate nicht als vollständig zählen
     assert rg.has_current_ai_review(body, head_sha) is False
-
-    # Zweiter Fall: Konkreter High-Befund im ## Verdict darf bei Teil-Review nicht gelöscht werden
-    high_comment = ar.format_review_comment(
-        head_sha=head_sha,
-        risk_level="CRITICAL",
-        model="gemini-4-hydrogen",
-        review_body=(
-            "## Standards\nOK\n\n## Verdict\n"
-            "Critical/High Findings: 1\n"
-            "- HIGH: Ungeprüfter Shell-Befehl in scripts/ci/x.py:42"
-        ),
-        truncated=True,
-    )
-    assert "Critical/High Findings: 1" in high_comment
-    assert "HIGH: Ungeprüfter Shell-Befehl in scripts/ci/x.py:42" in high_comment
-    assert rg.has_current_ai_review(high_comment, head_sha) is False
 
 
 def test_ai_review_retries_on_503_and_falls_back_to_next_model(
@@ -460,9 +427,11 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
     assert "Closes #3" in parse_qs(urlparse(out_url).query)["body"][0]
 
 
-def test_pr_link_git_changed_files_catches_renames_and_umlauts(tmp_path: Path) -> None:
+def test_git_changed_files_and_diff_handle_renames_umlauts_and_diff_relative(
+    tmp_path: Path,
+) -> None:
     repo = tmp_path / "repo"
-    (repo / "ansible").mkdir(parents=True)
+    (repo / "ansible" / "roles" / "demo").mkdir(parents=True)
     (repo / "docs").mkdir(parents=True)
     (repo / "ansible" / "tasks.yml").write_text("---\n", encoding="utf-8")
 
@@ -472,19 +441,34 @@ def test_pr_link_git_changed_files_catches_renames_and_umlauts(tmp_path: Path) -
     run_git("init", "-q", "-b", "main")
     run_git("config", "user.email", "ci@example.invalid")
     run_git("config", "user.name", "CI Test")
+    # Explizit diff.relative=true setzen, um Aufrufe aus Unterverzeichnissen zu testen
+    run_git("config", "diff.relative", "true")
     run_git("add", ".")
     run_git("commit", "-q", "-m", "init")
 
     run_git("checkout", "-q", "-b", "feat/move-and-umlaut")
     run_git("mv", "ansible/tasks.yml", "docs/tasks.yml")
-    (repo / "ansible" / "überblick.yml").write_text("---\n", encoding="utf-8")
+    (repo / "ansible" / "roles" / "demo" / "überblick.yml").write_text(
+        "demo_flag: true\n", encoding="utf-8"
+    )
     run_git("add", ".")
     run_git("commit", "-q", "-m", "move ansible file and add umlaut file")
 
-    changed = pl.git_changed_files("main", cwd=str(repo))
+    docs_cwd = str(repo / "docs")
+    changed = pl.git_changed_files("main", cwd=docs_cwd)
     deploy_hits = pl.find_vm103_deploy_paths(changed)
     assert "ansible/tasks.yml" in deploy_hits
-    assert "ansible/überblick.yml" in deploy_hits
+    assert "ansible/roles/demo/überblick.yml" in deploy_hits
+
+    # Risk Gate stuft den Umlaut-Ansible-Pfad korrekt als HIGH ein (nicht STANDARD)
+    risk_level, _ = rg.classify_paths(rg.git_changed_files("main", cwd=docs_cwd))
+    assert risk_level == "HIGH"
+
+    # AI-Reviewer-Diff enthält die Umlaut-Datei vollständig auch bei Aufruf aus Unterordner
+    diff_text, truncated = ar.collect_filtered_diff("main", cwd=docs_cwd)
+    assert truncated is False
+    assert "ansible/roles/demo/überblick.yml" in diff_text
+    assert "demo_flag: true" in diff_text
 
 
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
