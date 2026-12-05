@@ -77,12 +77,11 @@ jobs:
               per_page: 100,
             });
             const labels = pr.labels.map((l) => l.name).join(",");
-            const commentText = comments
+            const botComments = comments
               .filter((c) => c.user && c.user.login === "github-actions[bot]")
-              .map((c) => c.body || "")
-              .join("\n\n---\n\n");
+              .map((c) => c.body || "");
             fs.writeFileSync("/tmp/pr_body.md", pr.body || "", "utf8");
-            fs.writeFileSync("/tmp/pr_comments.md", commentText, "utf8");
+            fs.writeFileSync("/tmp/pr_comments.json", JSON.stringify(botComments), "utf8");
             core.setOutput("labels", labels);
             core.setOutput("head_sha", pr.head.sha);
 
@@ -96,5 +95,5 @@ jobs:
             --base-ref "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
             --pr-body-file /tmp/pr_body.md \
-            --review-comments-file /tmp/pr_comments.md \
+            --review-comments-file /tmp/pr_comments.json \
             --labels "$PR_LABELS"

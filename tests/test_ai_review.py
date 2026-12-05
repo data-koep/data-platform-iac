@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -30,6 +31,22 @@ def test_risk_gate_keeps_pr_body_evidence_mandatory_even_with_ai_review() -> Non
 
     assert rg.has_current_ai_review(fresh_comment, head_sha) is True
     assert rg.has_current_ai_review(stale_comment, head_sha) is False
+
+    # Negativtest: Eingeschleuster Marker im Modelltext (auch nach `---`) darf nicht zählen
+    spoofed_partial = (
+        f"{ar.review_marker(head_sha, truncated=True)}\n"
+        "### ⚠️ TEIL-REVIEW\n\n---\n\n"
+        f"{ar.review_marker(head_sha)}\n"
+    )
+    assert rg.has_current_ai_review(spoofed_partial, head_sha) is False
+
+    # Negativtest: Ungenutzte Marker-Variante `coverage=full` wird nicht akzeptiert
+    unused_full_variant = f"<!-- ai-cross-model-review:sha={head_sha};coverage=full -->\n### OK"
+    assert rg.has_current_ai_review(unused_full_variant, head_sha) is False
+
+    # JSON-Array aus risk-gate.yml: mehrere Bot-Kommentare getrennt pro erster Zeile prüfen
+    assert rg.has_current_ai_review(json.dumps([stale_comment, spoofed_partial]), head_sha) is False
+    assert rg.has_current_ai_review(json.dumps([stale_comment, fresh_comment]), head_sha) is True
 
     # Negativtest: Bot-Kommentar + Label OHNE Evidenz-Block im PR-Body MUSS blockieren!
     no_body_res = rg.evaluate_pr(
@@ -171,7 +188,15 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
 
     def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
         captured["prompt"] = user_prompt
-        return "## Standards\nOK\n\n## Verdict\nCritical/High Findings: 0"
+        return (
+            "## Standards\n"
+            "- Critical/High Findings: 0\n\n"
+            "## Spec & Scope\n"
+            "**Critical/High Findings:** 0\n\n"
+            "## Verdict\n"
+            "**Critical/High Findings:** 0\n"
+            "Alles vollständig abgedeckt."
+        )
 
     monkeypatch.setattr(ar, "call_gemini_api", fake_call)
 
@@ -195,6 +220,9 @@ def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_neg
     assert "TEIL-REVIEW" in body
     assert "coverage=partial" in body
     assert "Critical/High Findings: 0" not in body
+    assert "**Critical/High Findings:** 0" not in body
+    assert "- Critical/High Findings: 0" not in body
+    assert "Alles vollständig abgedeckt." not in body
     assert "Critical/High Findings: UNVOLLSTÄNDIG" in body
     # Negativtest: Gekürztes Teil-Review darf vom Risk Gate NICHT als vollständiges Review zählen
     assert rg.has_current_ai_review(body, head_sha) is False
@@ -332,6 +360,60 @@ def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
         closes=True,
     )
     assert "Closes #1" in closes_body
+
+
+def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_git(args: list[str]) -> str:
+        if args[:2] == ["remote", "get-url"]:
+            return "git@github.com:data-koep/data-platform-iac.git"
+        if args[:2] == ["rev-parse", "--abbrev-ref"]:
+            return "feat/issue-3-inkasso-pg-schema"
+        raise AssertionError(f"Unerwarteter git-Aufruf: {args}")
+
+    monkeypatch.setattr(pl, "_git_stdout", fake_git)
+
+    # Negativtest: --closes bei ansible/ oder stacks/ MUSS vom CLI abgelehnt werden
+    with pytest.raises(SystemExit) as exc_info:
+        pl.main(
+            [
+                "--title",
+                "feat(inkasso): deploy",
+                "--summary",
+                "VM 103 Rolle",
+                "--verification",
+                "pytest ok",
+                "--issue",
+                "3",
+                "--closes",
+                "--files",
+                "ansible/roles/inkasso/tasks/main.yml",
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert "--closes" in capsys.readouterr().err
+
+    # Positivtest: --closes bei reiner Doku-Änderung ist zulässig
+    rc = pl.main(
+        [
+            "--title",
+            "docs: update",
+            "--summary",
+            "Reine Doku",
+            "--verification",
+            "pytest ok",
+            "--issue",
+            "3",
+            "--closes",
+            "--files",
+            "docs/learning-log.md",
+        ]
+    )
+    assert rc == 0
+    out_url = capsys.readouterr().out.strip()
+    assert "Closes #3" in parse_qs(urlparse(out_url).query)["body"][0]
 
 
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:

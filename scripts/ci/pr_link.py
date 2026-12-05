@@ -22,6 +22,26 @@ _GITHUB_REMOTE_RE = re.compile(
 
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
+_VM103_DEPLOY_PREFIXES: tuple[str, ...] = ("ansible/", "stacks/", "dbt/", "dagu/")
+_VM103_DEPLOY_BASENAME_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),
+    re.compile(r"^dockerfile(?:\..+)?$", re.IGNORECASE),
+)
+
+
+def find_vm103_deploy_paths(changed_files: Sequence[str]) -> list[str]:
+    """Ermittelt VM-103-Deploy-Pfade, die laut ADR 0001 nicht per Merge schließen dürfen."""
+    hits: list[str] = []
+    for raw in changed_files:
+        norm = rg.normalize_path(raw)
+        if not norm:
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        if any(norm.startswith(pref) for pref in _VM103_DEPLOY_PREFIXES) or any(
+            pat.search(base) for pat in _VM103_DEPLOY_BASENAME_RES
+        ):
+            hits.append(norm)
+    return sorted(set(hits))
 
 
 def parse_github_repo(remote_url: str) -> str:
@@ -110,16 +130,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Zusammenarbeits-Modus",
     )
     parser.add_argument("--base", default="main", help="Ziel-Branch (Standard: main)")
+    parser.add_argument("--files", nargs="*", default=None, help="Explizite Dateiliste (Tests)")
     args = parser.parse_args(argv)
 
     remote_url = _git_stdout(["remote", "get-url", "origin"])
     repo = parse_github_repo(remote_url)
     branch = _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"])
-    changed = [
-        line.strip()
-        for line in _git_stdout(["diff", "--name-only", f"origin/{args.base}...HEAD"]).splitlines()
-        if line.strip()
-    ]
+    changed = (
+        list(args.files)
+        if args.files is not None
+        else [
+            line.strip()
+            for line in _git_stdout(
+                ["diff", "--name-only", f"origin/{args.base}...HEAD"]
+            ).splitlines()
+            if line.strip()
+        ]
+    )
+    if args.closes:
+        deploy_hits = find_vm103_deploy_paths(changed)
+        if deploy_hits:
+            preview = ", ".join(deploy_hits[:5])
+            parser.error(
+                "`--closes` ist bei VM-103-Deploy-Pfaden unzulässig (ADR 0001: 2-stufiges "
+                f"red-to-green, stattdessen Standard `Refs #` nutzen): {preview}"
+            )
     risk_level, _ = rg.classify_paths(changed)
     body = build_pr_body(
         issue=args.issue,

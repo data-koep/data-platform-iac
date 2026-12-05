@@ -37,7 +37,15 @@ DEFAULT_TIMEOUT_S = 35
 MAX_DIFF_CHARS = 180_000
 DIFF_EXCLUDED_FILES = frozenset({"uv.lock"})
 COMMENT_MARKER_PREFIX = "<!-- ai-cross-model-review:sha="
-_ZERO_FINDINGS_RE = re.compile(r"(?im)^(\s*Critical/High\s+Findings\s*:\s*)0\b.*$")
+_ZERO_FINDINGS_RE = re.compile(
+    r"(?im)^(\s*(?:[-*+]\s+)?[*_`]*Critical/High\s+Findings[*_`]*\s*:[\s*_`]*)(?:0\b.*)$"
+)
+_VERDICT_SECTION_RE = re.compile(r"(?ims)^##\s+Verdict\b.*?(?=^##\s+|\Z)")
+_PARTIAL_VERDICT_BLOCK = (
+    "## Verdict\n"
+    "Critical/High Findings: UNVOLLSTÄNDIG "
+    "(Diff gekürzt – vollständiges manuelles Review erforderlich)"
+)
 
 _SYSTEM_PROMPT = (
     "Du bist ein strenger, unabhängiger Senior-Code-Reviewer für ein Data-Engineering-Monorepo.\n"
@@ -249,6 +257,10 @@ def format_review_comment(
             r"\1UNVOLLSTÄNDIG (Diff gekürzt – vollständiges manuelles Review erforderlich)",
             body,
         )
+        if _VERDICT_SECTION_RE.search(body):
+            body = _VERDICT_SECTION_RE.sub(_PARTIAL_VERDICT_BLOCK + "\n\n", body).strip()
+        else:
+            body = f"{body}\n\n{_PARTIAL_VERDICT_BLOCK}".strip()
         header = (
             f"### ⚠️ TEIL-REVIEW (Diff gekürzt) – Cross-Model-Review "
             f"(`{risk_level}` · `{model}` · Commit `{short_sha}`)"

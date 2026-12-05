@@ -12,6 +12,7 @@ und erzwingt bei HIGH / CRITICAL:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import posixpath
 import re
@@ -82,9 +83,7 @@ _EVIDENCE_HEADING_RE = re.compile(r"(?im)^##\s+Verification\s*&\s*Review\s+Evide
 _NEXT_H2_RE = re.compile(r"(?m)^##\s+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
-_AI_REVIEW_MARKER_RE = re.compile(
-    r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})(?:;coverage=full)?\s*-->"
-)
+_AI_REVIEW_MARKER_RE = re.compile(r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})\s*-->")
 _CLOSES_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#\d+\b")
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
@@ -204,12 +203,33 @@ def has_filled_evidence(pr_body: str) -> bool:
     return bool(meaningful_lines) and total_chars >= _MIN_EVIDENCE_CHARS
 
 
-def has_current_ai_review(comments_text: str, head_sha: str) -> bool:
-    """Prüft, ob ein AI-Review-Kommentar exakt für den aktuellen `head_sha` vorliegt."""
+def _iter_comment_bodies(comments: str | Sequence[str]) -> list[str]:
+    """Zerlegt Bot-Kommentare robust (JSON-Liste aus CI oder einzelner Kommentar-String)."""
+    if not isinstance(comments, str):
+        return [str(item) for item in comments if str(item).strip()]
+    stripped = comments.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                return [item for item in parsed if item.strip()]
+        except json.JSONDecodeError:
+            pass
+    return [comments]
+
+
+def has_current_ai_review(comments_text: str | Sequence[str], head_sha: str) -> bool:
+    """Prüft ausschließlich die erste nicht-leere Zeile jedes Bot-Kommentars auf den SHA-Marker."""
     clean_sha = head_sha.strip().lower()
     if len(clean_sha) < 7:
         return False
-    for match in _AI_REVIEW_MARKER_RE.finditer(comments_text):
+    for comment in _iter_comment_bodies(comments_text):
+        first_line = next((line.strip() for line in comment.splitlines() if line.strip()), "")
+        match = _AI_REVIEW_MARKER_RE.fullmatch(first_line)
+        if not match:
+            continue
         reviewed_sha = match.group(1).lower()
         if clean_sha == reviewed_sha or clean_sha.startswith(reviewed_sha):
             return True
@@ -242,7 +262,7 @@ def evaluate_pr(
     labels: Iterable[str],
     *,
     head_sha: str = "",
-    review_comments: str = "",
+    review_comments: str | Sequence[str] = "",
 ) -> GateResult:
     """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz/Review und Labels."""
     risk_level, matched = classify_paths(changed_paths)
