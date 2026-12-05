@@ -1,0 +1,189 @@
+---
+# ----- 1. Pflicht-Secrets & Verzeichnisse -----
+- name: Inkasso Pflicht-Secrets pruefen
+  ansible.builtin.assert:
+    that:
+      - inkasso_admin_password | length >= 12
+      - inkasso_app_password | length >= 12
+      - inkasso_etl_ro_password | length >= 12
+    fail_msg: >-
+      INKASSO_ADMIN_PASSWORD, INKASSO_APP_PASSWORD und INKASSO_ETL_RO_PASSWORD
+      muessen in der lokalen .env (0600) mit mindestens 12 Zeichen gesetzt sein.
+    quiet: true
+  no_log: true
+
+- name: Inkasso Stack-Verzeichnisse anlegen
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0755"
+  loop:
+    - "{{ inkasso_stack_dir }}"
+    - "{{ inkasso_stack_dir }}/sql"
+
+- name: Systemgruppe fuer Non-Root postgres anlegen
+  ansible.builtin.group:
+    name: "{{ inkasso_pg_system_user }}"
+    gid: "{{ inkasso_pg_gid }}"
+    system: true
+    state: present
+
+- name: Systembenutzer fuer Non-Root postgres anlegen
+  ansible.builtin.user:
+    name: "{{ inkasso_pg_system_user }}"
+    uid: "{{ inkasso_pg_uid }}"
+    group: "{{ inkasso_pg_system_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password_lock: true
+    state: present
+
+- name: Inkasso PGDATA-Verzeichnis fuer Non-Root postgres anlegen
+  ansible.builtin.file:
+    path: "{{ inkasso_pgdata_dir }}"
+    state: directory
+    owner: "{{ inkasso_pg_uid }}"
+    group: "{{ inkasso_pg_gid }}"
+    mode: "0700"
+
+# ----- 2. Stack-Dateien & getrennte Secret-Env-Dateien -----
+- name: Inkasso compose.yml deployen
+  ansible.builtin.copy:
+    src: "{{ inkasso_stack_src }}/compose.yml"
+    dest: "{{ inkasso_stack_dir }}/compose.yml"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0644"
+  notify: Restart inkasso-pg
+
+- name: Inkasso SQL-Skripte deployen
+  ansible.builtin.copy:
+    src: "{{ inkasso_stack_src }}/sql/{{ item }}"
+    dest: "{{ inkasso_stack_dir }}/sql/{{ item }}"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0644"
+  loop: "{{ inkasso_sql_files }}"
+
+- name: Getrennte Secret-Env-Datei fuer inkasso-pg rendern
+  ansible.builtin.template:
+    src: env.pg.j2
+    dest: "{{ inkasso_stack_dir }}/.env.pg"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0600"
+  no_log: true
+  notify: Restart inkasso-pg
+
+- name: Getrennte Secret-Env-Datei fuer inkasso-sim rendern
+  ansible.builtin.template:
+    src: env.sim.j2
+    dest: "{{ inkasso_stack_dir }}/.env.sim"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Getrennte Secret-Env-Datei fuer inkasso-ro rendern
+  ansible.builtin.template:
+    src: env.ro.j2
+    dest: "{{ inkasso_stack_dir }}/.env.ro"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0600"
+  no_log: true
+
+# ----- 3. Container-Lifecycle & idempotente Schema-/Rollen-Initialisierung -----
+- name: Laufstatus von inkasso-pg pruefen
+  ansible.builtin.command:
+    argv:
+      - docker
+      - inspect
+      - -f
+      - "{{ '{{.State.Running}}' }}"
+      - "{{ inkasso_container_name }}"
+  register: inkasso_pg_running
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Container inkasso-pg starten falls nicht aktiv
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - up
+      - -d
+      - --wait
+      - inkasso-pg
+    chdir: "{{ inkasso_stack_dir }}"
+  when:
+    - not ansible_check_mode
+    - (inkasso_pg_running.stdout | default('') | trim) != 'true'
+  changed_when: true
+
+- name: Ausstehende Handler fuer inkasso-pg ausfuehren
+  ansible.builtin.meta: flush_handlers
+
+- name: Inkasso-Schema idempotent einspielen
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - -i
+      - "{{ inkasso_container_name }}"
+      - psql
+      - -U
+      - "{{ inkasso_admin_user }}"
+      - -d
+      - "{{ inkasso_db_name }}"
+      - -v
+      - ON_ERROR_STOP=1
+    stdin: "{{ lookup('file', inkasso_stack_src + '/sql/01_inkasso_schema.sql') }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Inkasso Sekundaer-Indizes idempotent einspielen
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - -i
+      - "{{ inkasso_container_name }}"
+      - psql
+      - -U
+      - "{{ inkasso_admin_user }}"
+      - -d
+      - "{{ inkasso_db_name }}"
+      - -v
+      - ON_ERROR_STOP=1
+    stdin: "{{ lookup('file', inkasso_stack_src + '/sql/02_inkasso_indexes.sql') }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Least-Privilege-Rollen und PUBLIC-Hardening idempotent anwenden
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - -i
+      - "{{ inkasso_container_name }}"
+      - psql
+      - -U
+      - "{{ inkasso_admin_user }}"
+      - -d
+      - "{{ inkasso_db_name }}"
+      - -v
+      - ON_ERROR_STOP=1
+    stdin: |
+      BEGIN;
+      SELECT set_config('inkasso.app_pw', '{{ inkasso_app_password | replace("'", "''") }}', true);
+      SELECT set_config('inkasso.ro_pw', '{{ inkasso_etl_ro_password | replace("'", "''") }}', true);
+      {{ lookup('file', inkasso_stack_src + '/sql/03_inkasso_roles.sql') }}
+      COMMIT;
+  no_log: true
+  changed_when: false
+  when: not ansible_check_mode
