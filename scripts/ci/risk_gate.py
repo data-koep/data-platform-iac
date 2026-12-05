@@ -35,9 +35,11 @@ _CRITICAL_EXACT: frozenset[str] = frozenset(
     {
         "AGENTS.md",
         ".github/CODEOWNERS",
+        "scripts/run-playbook.sh",
         "tests/test_agent_hooks.py",
         "tests/test_repo_policies.py",
         "tests/test_ai_review.py",
+        "tests/test_run_playbook.py",
     }
 )
 _CRITICAL_PREFIXES: tuple[str, ...] = (

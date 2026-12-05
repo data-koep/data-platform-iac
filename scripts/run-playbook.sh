@@ -2,8 +2,12 @@
 # Clean-Git Anti-Drift Deploy-Wrapper fuer Ansible (ADR 0001).
 # Erzwingt:
 #   1. Sauberen Git-Arbeitsbaum (bricht bei uncommitteten/untracked Aenderungen ab).
-#   2. Pflichtmaessigen Pre-Flight-Lauf (`--check --diff`) vor jedem echten Apply.
-#   3. Sichere .env-Rechte (0600), falls eine lokale .env vorhanden ist.
+#   2. Fuer jedes echte Apply (ohne --check/--syntax-check): Branch == main UND
+#      exakter Sync mit origin/main (kein Bypass-Flag).
+#   3. Pflichtmaessigen Pre-Flight-Lauf (`--check --diff`) vor jedem echten Apply.
+#   4. Automatischen Proxmox-Snapshot (`pre_deploy_<ts>_<sha>`) vor VM-103-Deploys
+#      (site.yml / Tags; Warnung bei > 3 pre_deploy-Snapshots).
+#   5. Sichere .env-Rechte (0600), falls eine lokale .env vorhanden ist.
 #
 # Beispiele:
 #   scripts/run-playbook.sh playbooks/00-proxmox-vm103.yml --check --diff
@@ -74,9 +78,13 @@ for arg in "$@"; do
 done
 
 ANSIBLE_CMD=("$ANSIBLE_PLAYBOOK_BIN")
+needs_auto_snapshot=0
 if [[ "$target" == *.yml || "$target" == *.yaml ]]; then
   if [[ -f "$target" ]]; then
     ANSIBLE_CMD+=("$target")
+    if [[ "$target" == "site.yml" ]]; then
+      needs_auto_snapshot=1
+    fi
   elif [[ -f "playbooks/$target" ]]; then
     ANSIBLE_CMD+=("playbooks/$target")
   else
@@ -85,16 +93,49 @@ if [[ "$target" == *.yml || "$target" == *.yaml ]]; then
   fi
 elif [[ "$target" == "all" ]]; then
   ANSIBLE_CMD+=("site.yml")
+  needs_auto_snapshot=1
 else
   ANSIBLE_CMD+=("site.yml" "--tags" "$target")
+  needs_auto_snapshot=1
 fi
 
 if [[ "$is_dry_run" -eq 1 ]]; then
   exec "${ANSIBLE_CMD[@]}" "$@"
 fi
 
-echo "[run-playbook] Clean Git OK. Starte verpflichtenden Pre-Flight (--check --diff)..."
+current_branch="$(git -C "$REPO_DIR" symbolic-ref --quiet --short HEAD || true)"
+if [[ "$current_branch" != "main" ]]; then
+  echo "FEHLER: Echtes Apply ist nur vom Branch 'main' erlaubt (aktuell: '${current_branch:-DETACHED}')." >&2
+  echo "Auf Feature-Branches sind nur Dry-Runs (--check --diff / --syntax-check) zulaessig." >&2
+  exit 2
+fi
+
+echo "[run-playbook] Branch 'main' OK. Pruefe Sync mit origin/main (git fetch)..."
+if ! git -C "$REPO_DIR" fetch --quiet origin main; then
+  echo "FEHLER: Konnte origin/main nicht abrufen. Kein Produktiv-Apply ohne verifizierten Remote-Sync." >&2
+  exit 2
+fi
+
+head_sha="$(git -C "$REPO_DIR" rev-parse HEAD)"
+origin_main_sha="$(git -C "$REPO_DIR" rev-parse origin/main)"
+if [[ "$head_sha" != "$origin_main_sha" ]]; then
+  echo "FEHLER: Lokales main ($head_sha) weicht von origin/main ($origin_main_sha) ab." >&2
+  echo "Bitte zuerst PR auf GitHub mergen und lokal 'git pull --ff-only' ausfuehren." >&2
+  exit 2
+fi
+
+echo "[run-playbook] Clean Git & main==origin/main OK. Starte verpflichtenden Pre-Flight (--check --diff)..."
 "${ANSIBLE_CMD[@]}" --check --diff "$@"
+
+if [[ "$needs_auto_snapshot" -eq 1 ]]; then
+  short_sha="$(git -C "$REPO_DIR" rev-parse --short=7 HEAD)"
+  snap_ts="$(date -u +%Y%m%d_%H%M%S)"
+  snap_name="pre_deploy_${snap_ts}_${short_sha}"
+  echo "[run-playbook] Erstelle automatischen Proxmox-Snapshot '${snap_name}' vor VM-103-Apply..."
+  "$ANSIBLE_PLAYBOOK_BIN" playbooks/proxmox-snapshot.yml \
+    -e "proxmox_snapshot_name=${snap_name}" \
+    -e "proxmox_snapshot_description=Auto pre-deploy snapshot for main@${short_sha}"
+fi
 
 echo "[run-playbook] Pre-Flight erfolgreich. Starte Apply (--diff)..."
 exec "${ANSIBLE_CMD[@]}" --diff "$@"
