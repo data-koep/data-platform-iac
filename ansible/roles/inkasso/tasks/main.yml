@@ -45,8 +45,8 @@
   ansible.builtin.file:
     path: "{{ inkasso_pgdata_dir }}"
     state: directory
-    owner: "{{ inkasso_pg_system_user }}"
-    group: "{{ inkasso_pg_system_user }}"
+    owner: "{{ inkasso_pg_uid }}"
+    group: "{{ inkasso_pg_gid }}"
     mode: "0700"
 
 # ----- 2. Stack-Dateien & getrennte Secret-Env-Dateien -----
