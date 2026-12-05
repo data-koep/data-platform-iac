@@ -45,8 +45,13 @@ def build_pr_body(
     risk_level: rg.RiskLevel,
     verification: str,
     learning_logged: bool = False,
+    closes: bool = False,
 ) -> str:
-    issue_line = f"Closes #{issue}" if issue else "<!-- Closes #... -->"
+    if issue:
+        issue_keyword = "Closes" if closes else "Refs"
+        issue_line = f"{issue_keyword} #{issue}"
+    else:
+        issue_line = "<!-- Refs #... -->"
     log_box = (
         "- [x] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` "
         "(im Diff enthalten)\n"
@@ -95,6 +100,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--verification", required=True, help="Lokaler red-to-green Nachweis")
     parser.add_argument("--issue", default=None, help="Issue-Nummer (ohne #)")
     parser.add_argument(
+        "--closes",
+        action="store_true",
+        help="Schreibt 'Closes #<issue>' statt Standard 'Refs #<issue>' (nur ohne VM-103-Deploy)",
+    )
+    parser.add_argument(
         "--mode",
         default="KI-Entwurf nach Spec (IaC / CI / Boilerplate / Test-Gerüste)",
         help="Zusammenarbeits-Modus",
@@ -118,6 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         risk_level=risk_level,
         verification=args.verification,
         learning_logged=learning_logs_updated(changed),
+        closes=args.closes,
     )
     url = build_compare_url(
         repo=repo,

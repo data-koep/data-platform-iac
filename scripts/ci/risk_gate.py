@@ -82,7 +82,9 @@ _EVIDENCE_HEADING_RE = re.compile(r"(?im)^##\s+Verification\s*&\s*Review\s+Evide
 _NEXT_H2_RE = re.compile(r"(?m)^##\s+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
-_AI_REVIEW_MARKER_RE = re.compile(r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})\s*-->")
+_AI_REVIEW_MARKER_RE = re.compile(
+    r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})(?:;coverage=full)?\s*-->"
+)
 _CLOSES_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#\d+\b")
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(

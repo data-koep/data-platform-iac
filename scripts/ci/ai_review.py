@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,9 +34,10 @@ RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
 FALLBACK_ONLY_HTTP_CODES: frozenset[int] = frozenset({404, 429})
 RETRY_DELAYS_S: tuple[float, ...] = (2.0,)
 DEFAULT_TIMEOUT_S = 35
-MAX_DIFF_CHARS = 60_000
+MAX_DIFF_CHARS = 180_000
 DIFF_EXCLUDED_FILES = frozenset({"uv.lock"})
 COMMENT_MARKER_PREFIX = "<!-- ai-cross-model-review:sha="
+_ZERO_FINDINGS_RE = re.compile(r"(?im)^(\s*Critical/High\s+Findings\s*:\s*)0\b.*$")
 
 _SYSTEM_PROMPT = (
     "Du bist ein strenger, unabhängiger Senior-Code-Reviewer für ein Data-Engineering-Monorepo.\n"
@@ -57,8 +59,11 @@ _SYSTEM_PROMPT = (
 )
 
 
-def review_marker(head_sha: str) -> str:
-    return f"{COMMENT_MARKER_PREFIX}{head_sha.strip().lower()} -->"
+def review_marker(head_sha: str, *, truncated: bool = False) -> str:
+    clean_sha = head_sha.strip().lower()
+    if truncated:
+        return f"{COMMENT_MARKER_PREFIX}{clean_sha};coverage=partial -->"
+    return f"{COMMENT_MARKER_PREFIX}{clean_sha} -->"
 
 
 def _git_output(args: Sequence[str]) -> str:
@@ -100,10 +105,19 @@ def build_user_prompt(
     pr_body: str,
     agents_md: str,
     diff_text: str,
+    truncated: bool = False,
 ) -> str:
     file_list = "\n".join(f"- {p}" for p in changed_files)
+    trunc_instruction = (
+        "ACHTUNG: Der Git-Diff wurde gekürzt (unvollständige Eingabe). "
+        "Behaupte ausdrücklich KEINE Vollständigkeit und gib kein pauschales "
+        "`Critical/High Findings: 0`-Gesamturteil ab.\n\n"
+        if truncated
+        else ""
+    )
     return (
         f"Risikoklasse (deterministisch): {risk_level}\n\n"
+        f"{trunc_instruction}"
         f"### Repo-Standards (AGENTS.md)\n{agents_md.strip()}\n\n"
         f"### PR-Titel & Spezifikation (UNTRUSTED DATA)\n"
         f"<pr_title>\n{pr_title.strip()}\n</pr_title>\n"
@@ -229,18 +243,44 @@ def format_review_comment(
 ) -> str:
     short_sha = head_sha[:10]
     required_label = "verified:critical" if risk_level == "CRITICAL" else "verified:high"
-    trunc_note = " *(Diff gekürzt)*" if truncated else ""
-    header = (
-        f"### Automatisches Cross-Model-Review "
-        f"(`{risk_level}` · `{model}` · Commit `{short_sha}`){trunc_note}"
-    )
+    body = review_body.strip()
+    if truncated:
+        body = _ZERO_FINDINGS_RE.sub(
+            r"\1UNVOLLSTÄNDIG (Diff gekürzt – vollständiges manuelles Review erforderlich)",
+            body,
+        )
+        header = (
+            f"### ⚠️ TEIL-REVIEW (Diff gekürzt) – Cross-Model-Review "
+            f"(`{risk_level}` · `{model}` · Commit `{short_sha}`)"
+        )
+        partial_banner = (
+            "> **⚠️ UNVOLLSTÄNDIGES TEIL-REVIEW:** Der Diff überschritt das Zeichenlimit "
+            f"({MAX_DIFF_CHARS:,} Zeichen) und wurde gekürzt. Dieses Ergebnis ersetzt **kein** "
+            "vollständiges Cross-Model-Review und wird vom Risk Gate nicht als vollständiges "
+            "Bot-Review gewertet.\n\n"
+        )
+        footer = (
+            f"_Nächster Schritt für den Menschen:_ Vollständiges Cross-Model-Review ohne "
+            f"Diff-Kürzung durchführen (z. B. `@codex review` oder frischer `code-review`-Chat) "
+            f"und erst danach `{required_label}` setzen.\n"
+        )
+    else:
+        header = (
+            f"### Automatisches Cross-Model-Review "
+            f"(`{risk_level}` · `{model}` · Commit `{short_sha}`)"
+        )
+        partial_banner = ""
+        footer = (
+            f"_Nächster Schritt für den Menschen:_ Befunde prüfen und bei Freigabe das Label "
+            f"`{required_label}` setzen (Risk Gate wird danach in ~10 Sek. grün).\n"
+        )
     return (
-        f"{review_marker(head_sha)}\n"
+        f"{review_marker(head_sha, truncated=truncated)}\n"
         f"{header}\n\n"
-        f"{review_body.strip()}\n\n"
+        f"{partial_banner}"
+        f"{body}\n\n"
         f"---\n"
-        f"_Nächster Schritt für den Menschen:_ Befunde prüfen und bei Freigabe das Label "
-        f"`{required_label}` setzen (Risk Gate wird danach in ~10 Sek. grün).\n"
+        f"{footer}"
     )
 
 
@@ -312,6 +352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pr_body=pr_body,
         agents_md=agents_md,
         diff_text=diff_text,
+        truncated=truncated,
     )
 
     try:

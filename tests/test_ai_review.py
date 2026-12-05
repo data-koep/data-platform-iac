@@ -157,6 +157,49 @@ def test_ai_review_generates_commit_bound_comment_with_mocked_gemini(
     assert "verified:high" in body
 
 
+def test_ai_review_truncated_diff_marks_partial_and_is_rejected_by_risk_gate_negative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "partial_comment.md"
+    head_sha = "bf165088520643726319f8832eccf96bff9d059a"
+    monkeypatch.setenv("GEMINI_API_KEY", "test_dummy_key_not_a_secret")
+    monkeypatch.setenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr(ar, "collect_filtered_diff", lambda _base: ("+big diff ... gekürzt", True))
+
+    captured: dict[str, Any] = {}
+
+    def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
+        captured["prompt"] = user_prompt
+        return "## Standards\nOK\n\n## Verdict\nCritical/High Findings: 0"
+
+    monkeypatch.setattr(ar, "call_gemini_api", fake_call)
+
+    rc = ar.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-sha",
+            head_sha,
+            "--pr-title",
+            "feat: large critical pr",
+            "--output-file",
+            str(out_file),
+            "--files",
+            ".github/workflows/ci.yml",
+        ]
+    )
+    assert rc == 0
+    assert "gekürzt" in captured["prompt"]
+    body = out_file.read_text(encoding="utf-8")
+    assert "TEIL-REVIEW" in body
+    assert "coverage=partial" in body
+    assert "Critical/High Findings: 0" not in body
+    assert "Critical/High Findings: UNVOLLSTÄNDIG" in body
+    # Negativtest: Gekürztes Teil-Review darf vom Risk Gate NICHT als vollständiges Review zählen
+    assert rg.has_current_ai_review(body, head_sha) is False
+
+
 def test_ai_review_retries_on_503_and_falls_back_to_next_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -275,9 +318,20 @@ def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
         parsed.path == "/data-koep/data-platform-iac/compare/main...feat/automate-ci-and-pr-review"
     )
     assert params["expand"] == ["1"]
-    assert "Closes #1" in params["body"][0]
+    assert "Refs #1" in params["body"][0]
+    assert "Closes #1" not in params["body"][0]
     assert "uv run pytest -> 85 passed" in params["body"][0]
     assert "- [ ] Bei Issue-Abschluss:" in params["body"][0]
+
+    closes_body = pl.build_pr_body(
+        issue="1",
+        mode="KI-Entwurf",
+        summary="Reiner Doku-PR",
+        risk_level="LOW",
+        verification="pytest ok",
+        closes=True,
+    )
+    assert "Closes #1" in closes_body
 
 
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
