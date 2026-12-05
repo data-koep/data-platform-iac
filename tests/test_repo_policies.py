@@ -399,12 +399,21 @@ def _init_temp_wrapper_repo(tmp_path: Path, stub_exit_code: int = 0) -> tuple[Pa
     (repo / "ansible" / "site.yml").write_text(
         "---\n- hosts: localhost\n  tasks: []\n", encoding="utf-8"
     )
+    (repo / "ansible" / "playbooks" / "proxmox-snapshot.yml").write_text(
+        "---\n- hosts: localhost\n  tasks: []\n", encoding="utf-8"
+    )
 
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main"], cwd=origin, check=True)
+
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "CI Test"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True)
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=repo, check=True)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -481,7 +490,12 @@ def test_run_playbook_wrapper_enforces_preflight_check_before_apply(tmp_path: Pa
     )
     assert res_apply.returncode == 0, res_apply.stderr
     calls_apply = log_file.read_text(encoding="utf-8").splitlines()
-    assert calls_apply == ["site.yml --check --diff", "site.yml --diff"]
+    assert len(calls_apply) == 3
+    assert calls_apply[0] == "site.yml --check --diff"
+    assert calls_apply[1].startswith(
+        "playbooks/proxmox-snapshot.yml -e proxmox_snapshot_name=pre_deploy_"
+    )
+    assert calls_apply[2] == "site.yml --diff"
 
 
 def test_run_playbook_wrapper_aborts_apply_when_preflight_fails_negative(tmp_path: Path) -> None:

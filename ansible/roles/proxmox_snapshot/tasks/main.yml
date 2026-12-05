@@ -32,3 +32,17 @@
       is regex('(?m)`->\\s+' ~ (proxmox_snapshot_name | regex_escape) ~ '\\b')
     )
   changed_when: true
+
+- name: Vorhandene pre_deploy-Snapshots pruefen und bei > 3 warnen
+  ansible.builtin.debug:
+    msg: >-
+      WARNUNG: Mit diesem Deploy existieren mehr als 3 pre_deploy-Snapshots auf
+      VM {{ proxmox_snapshot_vm_id }} (vorher: {{ pre_deploy_existing_count }},
+      Thin-Pool-Reserve ~14 GiB beachten). Bitte alte Snapshots bei Bedarf
+      manuell auf Proxmox entfernen (qm delsnapshot).
+  vars:
+    pre_deploy_existing_count: >-
+      {{ (proxmox_snapshot_list.stdout | regex_findall('`->\s+pre_deploy_[A-Za-z0-9_-]+')) | length }}
+  when:
+    - proxmox_snapshot_name is match('^pre_deploy_')
+    - (pre_deploy_existing_count | int) >= 3
