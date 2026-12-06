@@ -26,12 +26,15 @@
     name: "{{ dagu_user }}"
     uid: "{{ dagu_uid }}"
     group: "{{ dagu_group }}"
+    groups: []
+    append: false
     system: true
     shell: /usr/sbin/nologin
     create_home: false
     home: "{{ dagu_state_dir }}"
     password_lock: true
     state: present
+  notify: Restart dagu
   when: dagu_manage_user | bool
 
 # ----- 2. Verzeichnisse (numerische UID/GID gegen Check-Mode-chown-Fehler) -----
@@ -45,6 +48,22 @@
   loop:
     - "{{ dagu_config_dir }}"
     - "{{ dagu_dags_dir }}"
+
+- name: Root-only Docker-Konfigurationsverzeichnis fuer Wrapper anlegen
+  ansible.builtin.file:
+    path: "{{ dagu_docker_config_dir }}"
+    state: directory
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0700"
+
+- name: Minimale root-only Docker-Konfiguration fuer Wrapper deployen
+  ansible.builtin.copy:
+    content: "{}\n"
+    dest: "{{ dagu_docker_config_dir }}/config.json"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0600"
 
 - name: Dagu State- und Log-Verzeichnisse anlegen
   ansible.builtin.file:
@@ -78,35 +97,32 @@
     group: "{{ dagu_root_group }}"
     mode: "0700"
 
-# ----- 3. Gepinnte Dagu-Binary-Installation (idempotent & Check-Mode-sicher) -----
-- name: Pruefen ob Dagu-Binary bereits installiert ist
+# ----- 3. Gepinnte Dagu-Binary-Installation (SHA256-verifiziert & Check-Mode-sicher) -----
+- name: Installiertes Dagu-Binary und SHA256-Digest pruefen
   ansible.builtin.stat:
     path: "{{ dagu_bin_path }}"
+    checksum_algorithm: sha256
+    get_checksum: true
   register: dagu_bin_stat
   check_mode: false
 
-- name: Installierte Dagu-Version auslesen
-  ansible.builtin.command:
-    argv:
-      - "{{ dagu_bin_path }}"
-      - version
-  register: dagu_installed_version
-  changed_when: false
-  failed_when: false
-  check_mode: false
-  when: dagu_bin_stat.stat.exists
-
-- name: Dagu-Installationsbedarf bestimmen
+- name: Dagu-Installationsbedarf anhand gepinntem Binary-SHA256 bestimmen
   ansible.builtin.set_fact:
     dagu_binary_needs_install: >-
       {{
         not (dagu_bin_stat.stat.exists | default(false))
-        or (dagu_installed_version.rc | default(1)) != 0
-        or not (
-          (dagu_installed_version.stdout | default(''))
-          is regex('(^|[^0-9])v?' ~ (dagu_version | regex_escape) ~ '([^0-9]|$)')
-        )
+        or (dagu_bin_stat.stat.checksum | default('') | lower) != (dagu_binary_sha256 | lower)
       }}
+
+- name: Ausstehenden Dagu-Binary-Austausch im Check-Mode melden
+  ansible.builtin.debug:
+    msg: >-
+      Dagu-Binary {{ dagu_bin_path }} wuerde auf v{{ dagu_version }}
+      (sha256:{{ dagu_binary_sha256 }}) installiert/aktualisiert werden.
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - dagu_binary_needs_install | bool
 
 - name: Versioniertes Dagu-Extraktionsverzeichnis anlegen
   ansible.builtin.file:
@@ -144,6 +160,29 @@
     - not ansible_check_mode
     - dagu_binary_needs_install | bool
 
+- name: SHA256-Digest des entpackten Dagu-Binaries pruefen
+  ansible.builtin.stat:
+    path: "{{ dagu_cache_dir }}/v{{ dagu_version }}/dagu"
+    checksum_algorithm: sha256
+    get_checksum: true
+  register: dagu_extracted_bin_stat
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
+- name: Entpacktes Dagu-Binary gegen gepinnten SHA256-Digest verifizieren
+  ansible.builtin.assert:
+    that:
+      - dagu_extracted_bin_stat.stat.exists | default(false)
+      - (dagu_extracted_bin_stat.stat.checksum | default('') | lower) == (dagu_binary_sha256 | lower)
+    fail_msg: >-
+      Entpacktes Dagu-Binary hat unerwarteten SHA256-Digest
+      ({{ dagu_extracted_bin_stat.stat.checksum | default('fehlt') }} != {{ dagu_binary_sha256 }}).
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
 - name: Dagu-Binary nach Zielpfad installieren
   ansible.builtin.copy:
     src: "{{ dagu_cache_dir }}/v{{ dagu_version }}/dagu"
@@ -157,7 +196,7 @@
     - not ansible_check_mode
     - dagu_binary_needs_install | bool
 
-# ----- 4. Konfiguration & DAG-Dateien -----
+# ----- 4. Konfiguration & DAG-Dateien (inkl. Anti-Drift-Bereinigung) -----
 - name: Dagu-Konfiguration rendern
   ansible.builtin.template:
     src: config.yaml.j2
@@ -167,6 +206,16 @@
     mode: "0640"
   notify: Restart dagu
 
+- name: Soll-Liste der verwalteten Dagu-DAG-Dateien ermitteln
+  ansible.builtin.set_fact:
+    dagu_source_dag_paths: >-
+      {{
+        (
+          query('ansible.builtin.fileglob', dagu_dags_src + '/*.yaml')
+          + query('ansible.builtin.fileglob', dagu_dags_src + '/*.yml')
+        ) | unique | sort
+      }}
+
 - name: Dagu-DAG-Definitionen deployen
   ansible.builtin.copy:
     src: "{{ item }}"
@@ -174,13 +223,36 @@
     owner: "{{ dagu_root_owner }}"
     group: "{{ dagu_gid }}"
     mode: "0640"
-  loop: >-
-    {{
-      (
-        query('ansible.builtin.fileglob', dagu_dags_src + '/*.yaml')
-        + query('ansible.builtin.fileglob', dagu_dags_src + '/*.yml')
-      ) | unique | sort
-    }}
+  loop: "{{ dagu_source_dag_paths }}"
+
+- name: Pruefen ob DAG-Zielverzeichnis bereits existiert
+  ansible.builtin.stat:
+    path: "{{ dagu_dags_dir }}"
+  register: dagu_dags_dir_stat
+  check_mode: false
+
+- name: Bestehende Ansible-verwaltete DAG-Dateien erfassen
+  ansible.builtin.find:
+    paths: "{{ dagu_dags_dir }}"
+    patterns:
+      - "*.yaml"
+      - "*.yml"
+    file_type: file
+    contains: "# MANAGED BY ANSIBLE"
+  register: dagu_deployed_managed_dags
+  check_mode: false
+  when: dagu_dags_dir_stat.stat.exists | default(false)
+
+- name: Verwaiste Ansible-verwaltete DAG-Dateien entfernen
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ dagu_deployed_managed_dags.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when:
+    - dagu_dags_dir_stat.stat.exists | default(false)
+    - (item.path | basename) not in (dagu_source_dag_paths | map('basename') | list)
 
 # ----- 5. Argumentfreie Job-Wrapper & Sudoers-Allowlist -----
 - name: Argumentfreien Inkasso-Tick-Wrapper deployen
@@ -236,3 +308,160 @@
   when:
     - dagu_manage_service | bool
     - not ansible_check_mode or (dagu_unit_stat.stat.exists | default(false))
+
+# ----- 7. Tailnet-only HTTPS-Proxy via Tailscale Serve (kein Funnel) -----
+- name: Pruefen ob Tailscale-Binary fuer HTTPS-Serve vorhanden ist
+  ansible.builtin.stat:
+    path: /usr/bin/tailscale
+  register: dagu_tailscale_bin
+  check_mode: false
+  when: dagu_tailscale_serve_enabled | bool
+
+- name: Tailscale-Status fuer Dagu HTTPS-Serve abfragen
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - status
+      - --json
+  register: dagu_tailscale_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_bin.stat.exists | default(false)
+
+- name: Tailscale-Verbindungsstatus und MagicDNS-Name auswerten
+  ansible.builtin.set_fact:
+    dagu_tailscale_running: >-
+      {{
+        (dagu_tailscale_status.rc | default(1)) == 0
+        and (
+          (dagu_tailscale_status.stdout | default('{}') | from_json).get('BackendState', '')
+          == 'Running'
+        )
+      }}
+    dagu_tailscale_dns_name: >-
+      {{
+        (
+          (dagu_tailscale_status.stdout | default('{}') | from_json)
+          .get('Self', {})
+          .get('DNSName', '')
+        ) | regex_replace('\.$', '')
+      }}
+  when: dagu_tailscale_serve_enabled | bool
+
+- name: Aktiven Tailscale-Daemon fuer HTTPS-Serve sicherstellen
+  ansible.builtin.assert:
+    that:
+      - dagu_tailscale_running | default(false) | bool
+      - (dagu_tailscale_dns_name | default('') | length) > 0
+    fail_msg: >-
+      Tailscale muss aktiv und mit MagicDNS verbunden sein, um den Tailnet-only
+      HTTPS-Endpunkt fuer Dagu bereitzustellen (Issue #4).
+    quiet: true
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_manage_service | bool
+
+- name: Aktuelle Tailscale-Serve-Konfiguration abfragen
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - serve
+      - status
+      - --json
+  register: dagu_tailscale_serve_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+
+- name: Tailscale-Serve-Konvergenz pruefen (strikt Tailnet-only, kein Funnel)
+  ansible.builtin.set_fact:
+    dagu_tailscale_serve_hostport: "{{ dagu_tailscale_dns_name }}:{{ dagu_tailscale_serve_https_port }}"
+    dagu_tailscale_serve_json: "{{ dagu_tailscale_serve_status.stdout | default('{}') | from_json }}"
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+
+- name: Tailscale-Serve- und Funnel-Status ableiten
+  ansible.builtin.set_fact:
+    dagu_tailscale_funnel_active: >-
+      {{
+        dagu_tailscale_serve_json.get('AllowFunnel', {})
+        .get(dagu_tailscale_serve_hostport, false) | bool
+      }}
+    dagu_tailscale_serve_configured: >-
+      {{
+        (
+          dagu_tailscale_serve_json.get('TCP', {})
+          .get(dagu_tailscale_serve_https_port | string, {})
+          .get('HTTPS', false) | bool
+        )
+        and (
+          dagu_tailscale_serve_json.get('Web', {})
+          .get(dagu_tailscale_serve_hostport, {})
+          .get('Handlers', {})
+          .get('/', {})
+          .get('Proxy', '') == dagu_tailscale_serve_target
+        )
+      }}
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+
+- name: Ausstehende Tailscale-Funnel-Deaktivierung im Check-Mode melden
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale Funnel auf HTTPS-Port {{ dagu_tailscale_serve_https_port }} wuerde
+      deaktiviert werden (strikt Tailnet-only).
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_funnel_active | default(false) | bool
+
+- name: Tailscale Funnel fuer Dagu-Port deaktivieren (strikt Tailnet-only)
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - funnel
+      - "--https={{ dagu_tailscale_serve_https_port }}"
+      - "off"
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_funnel_active | default(false) | bool
+
+- name: Ausstehende Tailscale-HTTPS-Serve-Konfiguration im Check-Mode melden
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale HTTPS-Serve (--https={{ dagu_tailscale_serve_https_port }} ->
+      {{ dagu_tailscale_serve_target }}) wuerde konfiguriert werden.
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+    - not (dagu_tailscale_serve_configured | default(false) | bool)
+
+- name: Tailscale HTTPS-Serve fuer Dagu konfigurieren (nur Tailnet)
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - serve
+      - --bg
+      - "--https={{ dagu_tailscale_serve_https_port }}"
+      - "{{ dagu_tailscale_serve_target }}"
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+    - not (dagu_tailscale_serve_configured | default(false) | bool)

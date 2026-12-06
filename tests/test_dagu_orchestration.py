@@ -14,6 +14,7 @@ Prueft alle Sicherheits- und Architektur-Invarianten aus ADR 0001 fuer die Dagu-
 from __future__ import annotations
 
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -35,6 +36,7 @@ DAGS_DIR = REPO_ROOT / "dagu"
 
 EXPECTED_DAGU_VERSION = "2.28.1"
 EXPECTED_DAGU_SHA256 = "f7139a4144a5f5c1691f1490096480fca8abc0cf8b45827ac04ab8935a7365de"
+EXPECTED_DAGU_BINARY_SHA256 = "b8524bf3e428d87f265da9303038d4de3b3ad544223e905cf49025d4a5b2ddbc"
 
 ALLOWED_SUDOERS_COMMANDS = frozenset(
     {
@@ -369,6 +371,23 @@ def check_dagu_user_not_in_docker(role_dir: Path) -> list[str]:
             if args.get("append") is True:
                 continue
             found_user = True
+            if args.get("groups") != [] or args.get("append") is not False:
+                errors.append(
+                    f"{tf.name} [{task_name}]: User `dagu` muss bestehende Zusatzgruppen "
+                    "explizit entfernen (`groups: []` und `append: false`)"
+                )
+            raw_notify = task.get("notify")
+            notify_list = (
+                [raw_notify]
+                if isinstance(raw_notify, str)
+                else [str(n) for n in raw_notify]
+                if isinstance(raw_notify, list)
+                else []
+            )
+            if "Restart dagu" not in notify_list:
+                errors.append(
+                    f"{tf.name} [{task_name}]: User-Aenderung muss `Restart dagu` notifizieren"
+                )
             if args.get("system") is not True:
                 errors.append(f"{tf.name} [{task_name}]: User `dagu` braucht `system: true`")
             uid_val = str(_resolve_value(args.get("uid"), resolved_ctx)).strip()
@@ -599,10 +618,20 @@ def check_dagu_sha256_pinning(role_dir: Path) -> list[str]:
         errors.append(
             f"defaults: `dagu_archive_sha256` muss 64 lowercase-Hex-Zeichen haben ({raw_sha!r})"
         )
+    raw_bin_sha = str(defaults.get("dagu_binary_sha256", "")).strip()
+    if not _SHA256_HEX_RE.match(raw_bin_sha):
+        errors.append(
+            f"defaults: `dagu_binary_sha256` muss 64 lowercase-Hex-Zeichen haben ({raw_bin_sha!r})"
+        )
 
     get_url_count = 0
+    has_binary_stat_sha256 = False
     for tf, task in _load_role_tasks(role_dir):
         task_name = str(task.get("name", "<unnamed>"))
+        for stat_mod in ("ansible.builtin.stat", "stat"):
+            stat_args = task.get(stat_mod)
+            if isinstance(stat_args, dict) and stat_args.get("checksum_algorithm") == "sha256":
+                has_binary_stat_sha256 = True
         for mod in _GET_URL_MODULES:
             args = task.get(mod)
             if not isinstance(args, dict):
@@ -622,6 +651,56 @@ def check_dagu_sha256_pinning(role_dir: Path) -> list[str]:
 
     if get_url_count == 0:
         errors.append("tasks: Kein `get_url`-Task fuer gepinnten Dagu-Download gefunden")
+    if not has_binary_stat_sha256:
+        errors.append(
+            "tasks: Installiertes Binary muss per `stat` (`checksum_algorithm: sha256`) "
+            "gegen `dagu_binary_sha256` verifiziert werden"
+        )
+    return errors
+
+
+def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
+    """Prueft, dass die Rolle einen Tailnet-only HTTPS-Proxy via `tailscale serve` verwaltet."""
+    errors: list[str] = []
+    defaults = _load_role_defaults(role_dir)
+    if defaults.get("dagu_tailscale_serve_enabled") is not True:
+        errors.append("defaults: `dagu_tailscale_serve_enabled: true` erforderlich (Issue #4)")
+    https_port = defaults.get("dagu_tailscale_serve_https_port")
+    if isinstance(https_port, bool) or not isinstance(https_port, int) or https_port <= 0:
+        errors.append(f"defaults: `dagu_tailscale_serve_https_port` ungueltig ({https_port!r})")
+
+    found_serve_cmd = False
+    for tf, task in _load_role_tasks(role_dir):
+        task_name = str(task.get("name", "<unnamed>"))
+        for mod in ("ansible.builtin.command", "command", "ansible.builtin.shell", "shell"):
+            args = task.get(mod)
+            if not isinstance(args, dict):
+                continue
+            argv = args.get("argv")
+            if not isinstance(argv, list):
+                continue
+            tokens = [str(tok) for tok in argv]
+            if (
+                len(tokens) >= 2
+                and tokens[0] == "tailscale"
+                and tokens[1] == "funnel"
+                and "off" not in tokens
+            ):
+                errors.append(
+                    f"{tf.name} [{task_name}]: `tailscale funnel` (Public-Internet) verboten"
+                )
+            if (
+                len(tokens) >= 3
+                and tokens[0] == "tailscale"
+                and tokens[1] == "serve"
+                and "--bg" in tokens
+                and any(tok.startswith("--https=") for tok in tokens)
+            ):
+                found_serve_cmd = True
+    if not found_serve_cmd:
+        errors.append(
+            "tasks: `tailscale serve --bg --https=...` fuer Tailnet-only HTTPS fehlt (Issue #4)"
+        )
     return errors
 
 
@@ -775,6 +854,27 @@ def check_wrapper_script_policy(script_text: str, script_name: str) -> list[str]
     if ".env.pg" in script_text or ".env.sim" in script_text:
         errors.append(f"{script_name}: Wrapper darf weder `.env.pg` noch `.env.sim` direkt laden")
 
+    dc_match = re.search(r'(?m)^export\s+DOCKER_CONFIG="([^"]+)"\s*$', script_text)
+    if not dc_match:
+        errors.append(
+            f'{script_name}: Root-only `export DOCKER_CONFIG="..."` erforderlich '
+            "(Schutz vor unprivilegierter Plugin-Injektion)"
+        )
+    else:
+        dc_path = dc_match.group(1).rstrip("/") or "/"
+        forbidden_dc_prefixes = (
+            "/tmp",  # noqa: S108 -- Blocklist gegen unprivilegiert beschreibbares /tmp
+            "/var/tmp",  # noqa: S108 -- Blocklist gegen unprivilegiert beschreibbares /var/tmp
+            "/var/lib/dagu",
+            "/var/log/dagu",
+            "/root",
+        )
+        if any(dc_path == p or dc_path.startswith(p + "/") for p in forbidden_dc_prefixes):
+            errors.append(
+                f"{script_name}: `DOCKER_CONFIG` (`{dc_path}`) darf nicht in `/tmp` oder "
+                "`dagu`-beschreibbaren Verzeichnissen liegen"
+            )
+
     for flag in ("--read-only", "no-new-privileges:true", ".env.ro"):
         if flag not in script_text:
             errors.append(f"{script_name}: Container-Haertungsflag `{flag}` fehlt")
@@ -867,8 +967,12 @@ def _write_synthetic_dagu_role(
     role_dir: Path,
     *,
     extra_user_groups: str | None = None,
+    clear_groups: bool = True,
+    notify_user_restart: bool = True,
     symbolic_owner: bool = False,
     sha256: str = EXPECTED_DAGU_SHA256,
+    binary_sha256: str = EXPECTED_DAGU_BINARY_SHA256,
+    include_binary_stat: bool = True,
     get_url_checksum: str = "sha256:{{ dagu_archive_sha256 }}",
 ) -> None:
     (role_dir / "defaults").mkdir(parents=True, exist_ok=True)
@@ -877,12 +981,28 @@ def _write_synthetic_dagu_role(
         "---\ndagu_user: dagu\ndagu_group: dagu\ndagu_uid: 975\ndagu_gid: 975\n"
         f'dagu_version: "{EXPECTED_DAGU_VERSION}"\n'
         f'dagu_archive_sha256: "{sha256}"\n'
+        f'dagu_binary_sha256: "{binary_sha256}"\n'
         'dagu_bind_host: "127.0.0.1"\ndagu_bind_port: 8080\n',
         encoding="utf-8",
     )
     owner_expr = '"{{ dagu_user }}"' if symbolic_owner else '"{{ dagu_uid }}"'
-    groups_line = f"    groups: {extra_user_groups}\n" if extra_user_groups else ""
+    if extra_user_groups:
+        groups_block = f"    groups: {extra_user_groups}\n"
+    elif clear_groups:
+        groups_block = "    groups: []\n    append: false\n"
+    else:
+        groups_block = ""
+    notify_block = "  notify: Restart dagu\n" if notify_user_restart else ""
     checksum_line = f'    checksum: "{get_url_checksum}"\n' if get_url_checksum else ""
+    stat_block = (
+        "- name: Stat dagu binary\n"
+        "  ansible.builtin.stat:\n"
+        "    path: /usr/local/bin/dagu\n"
+        "    checksum_algorithm: sha256\n"
+        "    get_checksum: true\n"
+        if include_binary_stat
+        else ""
+    )
     (role_dir / "tasks" / "main.yml").write_text(
         "---\n"
         "- name: Create dagu group\n"
@@ -898,13 +1018,15 @@ def _write_synthetic_dagu_role(
         "    system: true\n"
         "    shell: /usr/sbin/nologin\n"
         "    create_home: false\n"
-        f"{groups_line}"
+        f"{groups_block}"
+        f"{notify_block}"
         "- name: State dir\n"
         "  ansible.builtin.file:\n"
         "    path: /var/lib/dagu\n"
         "    state: directory\n"
         f"    owner: {owner_expr}\n"
         '    group: "{{ dagu_gid }}"\n'
+        f"{stat_block}"
         "- name: Download dagu\n"
         "  ansible.builtin.get_url:\n"
         "    url: https://example.invalid/dagu.tar.gz\n"
@@ -923,6 +1045,14 @@ def test_service_user_policy_positive_and_negative(tmp_path: Path) -> None:
     _write_synthetic_dagu_role(bad_docker, extra_user_groups="docker")
     hits_docker = check_dagu_user_not_in_docker(bad_docker)
     assert any("docker" in h for h in hits_docker)
+
+    bad_no_clear = tmp_path / "bad_no_clear"
+    _write_synthetic_dagu_role(bad_no_clear, clear_groups=False)
+    assert check_dagu_user_not_in_docker(bad_no_clear)
+
+    bad_no_notify = tmp_path / "bad_no_notify"
+    _write_synthetic_dagu_role(bad_no_notify, notify_user_restart=False)
+    assert check_dagu_user_not_in_docker(bad_no_notify)
 
     bad_owner = tmp_path / "bad_owner"
     _write_synthetic_dagu_role(bad_owner, symbolic_owner=True)
@@ -1095,7 +1225,9 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         "# MANAGED BY ANSIBLE\n"
         "set -euo pipefail\n"
         'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
-        "exec 9>/run/lock/inkasso-run-tick.lock\n"
+        'export DOCKER_CONFIG="/etc/dagu/docker-config"\n'
+        'LOCK_FILE="/var/lib/inkasso-locks/inkasso-run-tick.lock"\n'
+        'exec 9>"${LOCK_FILE}"\n'
         "flock -n 9 || exit 3\n"
         "stichtag=$(docker run --rm --user 1000:1000 --read-only --cap-drop ALL "
         "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
@@ -1109,6 +1241,7 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         "# MANAGED BY ANSIBLE\n"
         "set -euo pipefail\n"
         'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
+        'export DOCKER_CONFIG="/etc/dagu/docker-config"\n'
         "exec docker run --rm --user 1000:1000 --read-only --cap-drop ALL "
         "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
         "homelab-inkasso-sim:0.1.0 /app/dq_check.py --db --host inkasso-pg --port 5432\n"
@@ -1122,7 +1255,25 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         (good_tick.replace("# MANAGED BY ANSIBLE\n", ""), "inkasso-run-tick"),
         (good_tick.replace("set -euo pipefail\n", ""), "inkasso-run-tick"),
         (good_tick.replace("if [[ $# -ne 0 ]]", "if false"), "inkasso-run-tick"),
+        (
+            good_tick.replace(
+                "/etc/dagu/docker-config",
+                "/tmp/.docker",  # noqa: S108 -- Negativtest gegen /tmp-DOCKER_CONFIG
+            ),
+            "inkasso-run-tick",
+        ),
+        (
+            good_tick.replace('export DOCKER_CONFIG="/etc/dagu/docker-config"\n', ""),
+            "inkasso-run-tick",
+        ),
         (good_tick.replace("flock -n 9 || exit 3\n", ""), "inkasso-run-tick"),
+        (
+            good_dq.replace(
+                "/etc/dagu/docker-config",
+                "/tmp/.docker",  # noqa: S108 -- Negativtest gegen /tmp-DOCKER_CONFIG
+            ),
+            "inkasso-run-dq",
+        ),
         (good_dq.replace("--read-only ", ""), "inkasso-run-dq"),
         (good_dq.replace("--cap-drop ALL ", ""), "inkasso-run-dq"),
         (good_dq.replace("no-new-privileges:true ", ""), "inkasso-run-dq"),
@@ -1236,8 +1387,19 @@ def test_ansible_role_sha256_pinning() -> None:
     defaults = _load_role_defaults(DAGU_ROLE_DIR)
     assert defaults.get("dagu_version") == EXPECTED_DAGU_VERSION
     assert defaults.get("dagu_archive_sha256") == EXPECTED_DAGU_SHA256
+    assert defaults.get("dagu_binary_sha256") == EXPECTED_DAGU_BINARY_SHA256
     errors = check_dagu_sha256_pinning(DAGU_ROLE_DIR)
     assert not errors, "SHA256-Pinning-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_ansible_role_tailscale_https_serve_policy(tmp_path: Path) -> None:
+    errors = check_tailscale_https_serve_policy(DAGU_ROLE_DIR)
+    assert not errors, "Tailscale-HTTPS-Serve-Verstoesse:\n" + "\n".join(errors)
+
+    # Negativtest: fehlender tailscale serve Task oder unerlaubtes tailscale funnel
+    bad_role = tmp_path / "bad_ts"
+    _write_synthetic_dagu_role(bad_role)
+    assert check_tailscale_https_serve_policy(bad_role)
 
 
 def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
@@ -1311,6 +1473,7 @@ def _run_role_check_mode(
         "dagu_visudo_cmd": f"{_visudo_bin()} -cf %s",
         "dagu_manage_user": False,
         "dagu_manage_service": False,
+        "dagu_tailscale_serve_enabled": False,
         "dagu_root_owner": local_user,
         "dagu_root_group": local_group,
         "dagu_uid": os.getuid(),
@@ -1362,3 +1525,136 @@ def test_ansible_role_check_mode_upgrade_path(tmp_path: Path) -> None:
     assert "failed=0" in res.stdout
     assert "unreachable=0" in res.stdout
     assert "chown failed" not in res.stdout.lower()
+
+
+def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: Path) -> None:
+    """Prueft Konvergenz: falscher Binary-Digest & verwaiste managed DAGs melden `changed`."""
+    local_user, local_group = _verified_local_user_and_group()
+    root_dir = tmp_path / "converged"
+    config_dir = root_dir / "etc_dagu"
+    dags_dir = config_dir / "dags"
+    state_dir = root_dir / "var_lib_dagu"
+    log_dir = root_dir / "var_log_dagu"
+    cache_dir = root_dir / "var_cache_dagu"
+    lock_dir = root_dir / "var_lib_inkasso_locks"
+    systemd_dir = root_dir / "etc_systemd_system"
+    sudoers_dir = root_dir / "etc_sudoers_d"
+    wrapper_dir = root_dir / "usr_local_sbin"
+    bin_dir = root_dir / "usr_local_bin"
+    for pre_dir in (systemd_dir, sudoers_dir, wrapper_dir, bin_dir):
+        pre_dir.mkdir(parents=True, exist_ok=True)
+
+    # Stub-Binary mit bekanntem Hash anlegen (simuliert bereits installiertes Binary)
+    fake_bin = bin_dir / "dagu"
+    fake_bin.write_bytes(b"#!/bin/sh\necho v2.28.1\n")
+    fake_bin.chmod(0o755)
+
+    good_bin_sha = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
+    playbook = tmp_path / "apply_and_check_dagu.yml"
+    playbook.write_text(
+        "---\n"
+        "- name: Lokaler Apply+Check Konvergenz-Test fuer dagu-Rolle\n"
+        "  hosts: localhost\n"
+        "  connection: local\n"
+        "  gather_facts: false\n"
+        "  become: false\n"
+        "  roles:\n"
+        "    - role: dagu\n",
+        encoding="utf-8",
+    )
+    base_extra: dict[str, Any] = {
+        "dagu_bin_path": str(fake_bin),
+        "dagu_binary_sha256": good_bin_sha,
+        "dagu_cache_dir": str(cache_dir),
+        "dagu_config_dir": str(config_dir),
+        "dagu_dags_dir": str(dags_dir),
+        "dagu_state_dir": str(state_dir),
+        "dagu_data_dir": str(state_dir / "data"),
+        "dagu_log_dir": str(log_dir),
+        "dagu_systemd_unit_path": str(systemd_dir / "dagu.service"),
+        "dagu_sudoers_path": str(sudoers_dir / "dagu-inkasso"),
+        "dagu_wrapper_dir": str(wrapper_dir),
+        "dagu_lock_dir": str(lock_dir),
+        "dagu_dags_src": str(DAGS_DIR),
+        "dagu_visudo_cmd": f"{_visudo_bin()} -cf %s",
+        "dagu_manage_user": False,
+        "dagu_manage_service": False,
+        "dagu_tailscale_serve_enabled": False,
+        "dagu_root_owner": local_user,
+        "dagu_root_group": local_group,
+        "dagu_uid": os.getuid(),
+        "dagu_gid": os.getgid(),
+        "stacks_root": str(root_dir / "opt_stacks"),
+        "docker_network": "de-platform",
+    }
+    ansible_home = tmp_path / "ansible_home"
+    ansible_tmp = tmp_path / "ansible_tmp"
+    ansible_home.mkdir(exist_ok=True)
+    ansible_tmp.mkdir(exist_ok=True)
+    env = {
+        **os.environ,
+        "ANSIBLE_HOME": str(ansible_home),
+        "ANSIBLE_LOCAL_TEMP": str(ansible_tmp),
+        "ANSIBLE_REMOTE_TEMP": str(ansible_tmp),
+        "ANSIBLE_LOCALHOST_WARNING": "False",
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
+        "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+    }
+
+    # 1. Lokales Apply in tmp_path -> konvergierter Sollzustand
+    apply_res = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert apply_res.returncode == 0, (
+        f"Lokales Apply fehlgeschlagen:\n{apply_res.stdout}\n{apply_res.stderr}"
+    )
+
+    # 2. Check-Mode bei exakt passendem Binary-Digest -> changed=0
+    clean_check = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check", "--diff", "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_check.returncode == 0, clean_check.stdout + clean_check.stderr
+    assert "changed=0" in clean_check.stdout, clean_check.stdout
+
+    # 3. Binary-Drift (gleiche Version, falscher Digest) -> Check-Mode MUSS changed=1 melden
+    fake_bin.write_bytes(b"#!/bin/sh\necho v2.28.1 # tampered\n")
+    drift_check = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check", "--diff", "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert drift_check.returncode == 0, drift_check.stdout + drift_check.stderr
+    assert "changed=1" in drift_check.stdout, (
+        f"Binary-Drift wurde im Check-Mode nicht als changed=1 gemeldet:\n{drift_check.stdout}"
+    )
+
+    # 4. Stale managed DAG vs. fremde Datei: nur managed DAG wird bereinigt
+    fake_bin.write_bytes(b"#!/bin/sh\necho v2.28.1\n")
+    stale_dag = dags_dir / "retired-job.yaml"
+    stale_dag.write_text("# MANAGED BY ANSIBLE\nname: retired-job\n", encoding="utf-8")
+    manual_file = dags_dir / "unmanaged-note.yaml"
+    manual_file.write_text("# manual local note\nname: manual\n", encoding="utf-8")
+    prune_apply = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prune_apply.returncode == 0, prune_apply.stdout + prune_apply.stderr
+    assert not stale_dag.exists(), "Verwaister # MANAGED BY ANSIBLE DAG wurde nicht entfernt"
+    assert manual_file.exists(), "Unbeteiligte nicht-verwaltete Datei darf nicht geloescht werden"

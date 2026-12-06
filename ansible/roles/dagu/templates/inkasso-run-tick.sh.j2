@@ -7,7 +7,7 @@ if [[ $# -ne 0 ]]; then
   exit 2
 fi
 
-export DOCKER_CONFIG="/tmp/.docker"
+export DOCKER_CONFIG="{{ dagu_docker_config_dir }}"
 
 LOCK_FILE="{{ dagu_tick_lock_file }}"
 exec 9>"${LOCK_FILE}"
