@@ -204,6 +204,25 @@ zahlung_allocation_violations AS (
     LEFT JOIN tilg_by_zahlung tz ON tz.zahlung_id = z.zahlung_id
     WHERE z.betrag_eur <> COALESCE(tz.allocated_eur, 0.00)
 ),
+cross_case_allocation_violations AS (
+    SELECT
+        'cross_case_allocation' AS violation_type,
+        5 AS sort_group,
+        t.zuordnung_id AS sort_id,
+        t.tilgungsart AS sort_key,
+        jsonb_build_object(
+            'zuordnung_id', t.zuordnung_id,
+            'zahlung_id', t.zahlung_id,
+            'zahlung_akte_id', z.akte_id,
+            'forderung_id', t.forderung_id,
+            'forderung_akte_id', f.akte_id,
+            'betrag_eur', t.betrag_eur
+        ) AS details
+    FROM inkasso.tilgungs_zuordnungen t
+    JOIN inkasso.zahlungen z ON z.zahlung_id = t.zahlung_id
+    JOIN inkasso.forderungen f ON f.forderung_id = t.forderung_id
+    WHERE z.akte_id <> f.akte_id
+),
 all_violations AS (
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM component_violations
     UNION ALL
@@ -212,6 +231,9 @@ all_violations AS (
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM akten_saldo_violations
     UNION ALL
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM zahlung_allocation_violations
+    UNION ALL
+    SELECT violation_type, sort_group, sort_id, sort_key, details
+    FROM cross_case_allocation_violations
 )
 SELECT
     violation_type,
@@ -335,6 +357,25 @@ rls_korrektur_violations AS (
     WHERE z.zahlungsstatus = 'ruecklastschrift'
       AND t.tilgungsart = 'korrektur'
 ),
+orphaned_storniert_violations AS (
+    SELECT
+        'rls_orphaned_storniert' AS violation_type,
+        5 AS sort_group,
+        orig.zahlung_id AS sort_id,
+        orig.zahlungsstatus AS sort_key,
+        jsonb_build_object(
+            'zahlung_id', orig.zahlung_id,
+            'akte_id', orig.akte_id,
+            'zahlungs_ref', orig.zahlungs_ref,
+            'betrag_eur', orig.betrag_eur
+        ) AS details
+    FROM inkasso.zahlungen orig
+    LEFT JOIN inkasso.zahlungen rls
+        ON rls.storno_von_zahlung_id = orig.zahlung_id
+       AND rls.zahlungsstatus = 'ruecklastschrift'
+    WHERE orig.zahlungsstatus = 'storniert'
+      AND rls.zahlung_id IS NULL
+),
 all_violations AS (
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM rls_header_violations
     UNION ALL
@@ -344,6 +385,9 @@ all_violations AS (
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM rls_mirror_violations
     UNION ALL
     SELECT violation_type, sort_group, sort_id, sort_key, details FROM rls_korrektur_violations
+    UNION ALL
+    SELECT violation_type, sort_group, sort_id, sort_key, details
+    FROM orphaned_storniert_violations
 )
 SELECT
     violation_type,

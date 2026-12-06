@@ -58,9 +58,7 @@
     owner: "{{ target_user }}"
     group: "{{ target_user }}"
     mode: "0644"
-  notify:
-    - Restart inkasso-pg
-    - Build inkasso-sim image
+  notify: Restart inkasso-pg
 
 - name: Inkasso SQL-Skripte deployen
   ansible.builtin.copy:
@@ -70,7 +68,6 @@
     group: "{{ target_user }}"
     mode: "0644"
   loop: "{{ inkasso_sql_files }}"
-  notify: Build inkasso-sim image
 
 - name: Inkasso Dockerfile und DQ-Check deployen
   ansible.builtin.copy:
@@ -80,7 +77,6 @@
     group: "{{ target_user }}"
     mode: "0644"
   loop: "{{ inkasso_sim_files }}"
-  notify: Build inkasso-sim image
 
 - name: Inkasso Simulator-Paket deployen
   ansible.builtin.copy:
@@ -90,7 +86,6 @@
     group: "{{ target_user }}"
     mode: "0644"
   loop: "{{ query('ansible.builtin.fileglob', inkasso_stack_src + '/simulator/*.py') | sort }}"
-  notify: Build inkasso-sim image
 
 - name: Getrennte Secret-Env-Datei fuer inkasso-pg rendern
   ansible.builtin.template:
@@ -212,19 +207,44 @@
   changed_when: false
   when: not ansible_check_mode
 
-- name: Vorhandensein des inkasso-sim Images pruefen
+- name: Quell-Hash fuer inkasso-sim Build-Eingaben berechnen
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import hashlib, pathlib
+        root = pathlib.Path(".")
+        h = hashlib.sha256()
+        files = [
+            root / "Dockerfile",
+            root / "dq_check.py",
+            *sorted((root / "sql").glob("*.sql")),
+            *sorted((root / "simulator").glob("*.py")),
+        ]
+        for path in files:
+            h.update(path.as_posix().encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
+        print(h.hexdigest())
+    chdir: "{{ inkasso_stack_dir }}"
+  register: inkasso_sim_source_hash
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Source-Hash-Label des inkasso-sim Images pruefen
   ansible.builtin.command:
     argv:
       - docker
       - image
       - inspect
+      - -f
+      - "{{ '{{ index .Config.Labels \"org.homelab.inkasso.source_sha256\" }}' }}"
       - "{{ inkasso_sim_image }}"
-  register: inkasso_sim_image_present
+  register: inkasso_sim_image_label
   changed_when: false
   failed_when: false
   when: not ansible_check_mode
 
-- name: Container-Image inkasso-sim bauen falls nicht vorhanden
+- name: Container-Image inkasso-sim bauen falls fehlend oder veraltet
   ansible.builtin.command:
     argv:
       - docker
@@ -232,9 +252,12 @@
       - --profile
       - sim
       - build
+      - --build-arg
+      - "SOURCE_SHA256={{ inkasso_sim_source_hash.stdout | trim }}"
       - inkasso-sim
     chdir: "{{ inkasso_stack_dir }}"
   when:
     - not ansible_check_mode
-    - (inkasso_sim_image_present.rc | default(1)) != 0
+    - (inkasso_sim_image_label.rc | default(1)) != 0
+      or (inkasso_sim_image_label.stdout | default('') | trim) != (inkasso_sim_source_hash.stdout | default('') | trim)
   changed_when: true

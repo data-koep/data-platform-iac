@@ -460,6 +460,7 @@ class AkteState:
     last_mahnung_frist_bis: date | None = None
     active_plan: ZahlungsplanState | None = None
     eligible_lastschriften: list[EligibleLastschrift] = field(default_factory=list)
+    last_interest_event_date: date | None = None
 
 
 @dataclass
@@ -681,27 +682,50 @@ def _ensure_mandanten(state: SimulationState, buf: ChangeBuffer) -> None:
         buf.new_mandanten[mid] = rec
 
 
+def _accrue_akte_interest_until(
+    state: SimulationState,
+    akte: AkteState,
+    day: date,
+    buf: ChangeBuffer,
+    *,
+    period_start: date | None = None,
+) -> None:
+    """Schreibt Verzugszinsen seit dem letzten Zinsanker bis `day` cent-genau fort."""
+    if akte.uebergabe_datum >= day:
+        return
+    base_start = period_start if period_start is not None else day.replace(day=1)
+    accrual_start = max(akte.uebergabe_datum, base_start)
+    if akte.last_interest_event_date is not None and akte.last_interest_event_date > accrual_start:
+        accrual_start = akte.last_interest_event_date
+    if accrual_start >= day:
+        return
+
+    debtor = state.debtors_by_id[akte.schuldner_id]
+    for ford in akte.forderungen:
+        if ford.ledger.forderungsstatus not in _OPEN_FORDERUNG_STATUSES:
+            continue
+        principal = ford.ledger.offen_hauptforderung_eur
+        if principal <= _ZERO:
+            continue
+        delta = compute_verzugszinsen(principal, accrual_start, day, debtor.schuldner_typ)
+        if delta > _ZERO:
+            ford.ledger.verzugszinsen_eur += delta
+            ford.ledger.refresh_status()
+            buf.mark_forderung_dirty(ford)
+
+
 def _accrue_monthly_interest(state: SimulationState, day: date, buf: ChangeBuffer) -> None:
     if day.day != 1:
         return
     prev_month_first = (day - timedelta(days=1)).replace(day=1)
     for akte_id in sorted(state.open_akten):
-        akte = state.open_akten[akte_id]
-        if akte.uebergabe_datum >= day:
-            continue
-        debtor = state.debtors_by_id[akte.schuldner_id]
-        accrual_start = max(akte.uebergabe_datum, prev_month_first)
-        for ford in akte.forderungen:
-            if ford.ledger.forderungsstatus not in _OPEN_FORDERUNG_STATUSES:
-                continue
-            principal = ford.ledger.offen_hauptforderung_eur
-            if principal <= _ZERO:
-                continue
-            delta = compute_verzugszinsen(principal, accrual_start, day, debtor.schuldner_typ)
-            if delta > _ZERO:
-                ford.ledger.verzugszinsen_eur += delta
-                ford.ledger.refresh_status()
-                buf.mark_forderung_dirty(ford)
+        _accrue_akte_interest_until(
+            state,
+            state.open_akten[akte_id],
+            day,
+            buf,
+            period_start=prev_month_first,
+        )
 
 
 def _process_rls(
@@ -732,7 +756,9 @@ def _process_rls(
                 continue
             age_days = (day - item.buchungsdatum).days
             if 3 <= age_days <= 10 and rng.random() < daily_rls_prob:
+                _accrue_akte_interest_until(state, akte, day, buf)
                 reversals = reverse_payment_rls(ledgers, item.buchungen, rls_fee_eur=RLS_FEE_EUR)
+                akte.last_interest_event_date = day
                 buf.mark_zahlung_storniert(item.zahlung_id)
 
                 rls_zid = state.next_zahlung_id
@@ -800,13 +826,19 @@ def _record_payment(
     verwendungszweck: str,
     buf: ChangeBuffer,
     counters: RunCounters,
+    full_payoff: bool = False,
 ) -> bool:
     """Verbucht eine Zahlung via Paragraph 367 Abs. 1 BGB. Gibt True zurueck wenn Akte bezahlt."""
+    _accrue_akte_interest_until(state, akte, day, buf)
+    effective_amount = _akte_open_balance(akte) if full_payoff else amount
+    if effective_amount <= _ZERO:
+        return False
     ledgers = [f.ledger for f in akte.forderungen]
-    buchungen = allocate_payment_367(ledgers, amount)
+    buchungen = allocate_payment_367(ledgers, effective_amount)
     actual_paid = sum((b.betrag_eur for b in buchungen), _ZERO)
     if actual_paid <= _ZERO:
         return False
+    akte.last_interest_event_date = day
 
     new_rest = _akte_open_balance(akte)
     is_settled = new_rest <= _ZERO
@@ -879,7 +911,9 @@ def _process_installment_plans(
         plan = akte.active_plan
         if plan is None:
             continue
-        if day < plan.erste_rate_am or day.day != plan.faelligkeitstag_im_monat:
+        if day < plan.erste_rate_am or (
+            day != plan.erste_rate_am and day.day != plan.faelligkeitstag_im_monat
+        ):
             continue
 
         rest = _akte_open_balance(akte)
@@ -1000,7 +1034,8 @@ def _process_open_cases(
             )
             if rng.random() < spont_prob:
                 full_prob = 0.55 if akte.risikoklasse in ("A", "B") else 0.30
-                if rng.random() < full_prob or rest <= Decimal("25.00"):
+                is_full_payoff = rng.random() < full_prob or rest <= Decimal("25.00")
+                if is_full_payoff:
                     pay_amount = rest
                     if akte.aktenstatus in ("gerichtlich", "tituliert") and rng.random() < 0.20:
                         weg = "gerichtsvollzieher"
@@ -1023,6 +1058,7 @@ def _process_open_cases(
                     verwendungszweck=f"Zahlung {akte.aktenzeichen}",
                     buf=buf,
                     counters=counters,
+                    full_payoff=is_full_payoff,
                 )
                 if settled:
                     closed_ids.append(akte_id)
@@ -1043,6 +1079,13 @@ def _process_open_cases(
             )
             pid = state.next_zahlungsplan_id
             state.next_zahlungsplan_id += 1
+            raw_first_due = day + timedelta(days=rng.randint(7, 25))
+            if raw_first_due.day > 28:
+                next_year = raw_first_due.year + (1 if raw_first_due.month == 12 else 0)
+                next_month = (raw_first_due.month % 12) + 1
+                erste_rate_am = date(next_year, next_month, 1)
+            else:
+                erste_rate_am = raw_first_due
             plan = ZahlungsplanState(
                 zahlungsplan_id=pid,
                 akte_id=akte.akte_id,
@@ -1050,8 +1093,8 @@ def _process_open_cases(
                 gesamtbetrag_eur=rest,
                 raten_anzahl=raten_anzahl,
                 ratenbetrag_eur=ratenbetrag,
-                faelligkeitstag_im_monat=min(day.day, 28),
-                erste_rate_am=day + timedelta(days=rng.randint(7, 25)),
+                faelligkeitstag_im_monat=erste_rate_am.day,
+                erste_rate_am=erste_rate_am,
                 status="aktiv",
                 verpasste_raten_folge=0,
             )
@@ -2336,12 +2379,49 @@ def load_state_from_db(
                 )
             )
 
+    # 8. Letztes Zahlungs-/RLS-Ereignisdatum je offener Akte (Zinsanker)
+    cur.execute(
+        """
+        SELECT z.akte_id, MAX(z.buchungsdatum)
+        FROM inkasso.zahlungen z
+        JOIN inkasso.akten a ON a.akte_id = z.akte_id
+        WHERE z.buchungsdatum < %s
+          AND a.aktenstatus NOT IN (
+              'abgeschlossen_bezahlt', 'abgeschlossen_uneinbringlich', 'storniert'
+          )
+        GROUP BY z.akte_id
+        """,
+        (stichtag,),
+    )
+    for row in cur.fetchall():
+        aid = int(row[0])
+        if aid in state.open_akten:
+            state.open_akten[aid].last_interest_event_date = row[1]
+
     return state
 
 
 # ---------------------------------------------------------------------------
 # Admin-Schritte: Prepare, Finalize, Reset & DQ-Subprocess (inkasso_etl_ro)
 # ---------------------------------------------------------------------------
+
+
+def _preflight_check_role(cfg: PgRoleConfig, role_label: str) -> None:
+    """Prueft DB-Verbindung und Authentifizierung einer Rolle vor jeder Mutation."""
+    try:
+        with _connect(cfg) as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+    except psycopg.Error as exc:
+        raise RuntimeError(
+            f"Pre-Flight-Verbindungspruefung fuer {role_label} ({cfg.user}@{cfg.host}:{cfg.port}/"
+            f"{cfg.dbname}) fehlgeschlagen: {exc}"
+        ) from exc
+
+
+def _covers_full_macro_windows(start_date: date, end_date: date) -> bool:
+    """Prueft, ob [start_date, end_date] alle vier Makro-DQ-Kalenderfenster abdeckt."""
+    return start_date <= date(1996, 1, 1) and end_date >= date(2025, 12, 31)
 
 
 def _run_prepare_drop_secondary_indexes(admin_cfg: PgRoleConfig) -> None:
@@ -2536,6 +2616,14 @@ def run_bulk_init(
             print("Idempotenter No-Op: bulk_init ist bereits als 'completed' abgeschlossen.")
             return EXIT_OK
 
+        # Pre-Flight-Pruefung aller fuer bulk-init benoetigten Rollen vor jeder DB-Mutation
+        try:
+            _preflight_check_role(admin_cfg, "inkasso_admin")
+            _preflight_check_role(ro_cfg, "inkasso_etl_ro")
+        except RuntimeError as exc:
+            print(f"Fehler vor bulk_init-Start: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
         params_json = json.dumps(
             {
                 "profile": profile,
@@ -2592,7 +2680,7 @@ def run_bulk_init(
             _run_finalize_indexes_and_sequences(admin_cfg)
 
             # 4. DQ-Check (inkasso_etl_ro Subprocess)
-            skip_macro = (end_date - start_date).days < 7300
+            skip_macro = not _covers_full_macro_windows(start_date, end_date)
             _run_dq_subprocess(
                 ro_cfg,
                 dq_script=effective_dq_script,
@@ -2705,9 +2793,19 @@ def run_tick(
         bulk_seed = int(completed_bulk[0][4])
 
         tick_rows = [r for r in all_rows if str(r[0]) == "tick"]
+        # Unter exklusivem Advisory Lock sind verbliebene 'running'-Ticks verwaist
+        # (vorheriger Prozess abgebrochen, Fachdaten wurden von PG zurueckgerollt).
         if any(str(r[1]) == "running" for r in tick_rows):
-            print("Fail-Fast: Ein laufender tick-Eintrag wurde erkannt.", file=sys.stderr)
-            return EXIT_GUARD
+            with app_conn.transaction(), app_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE inkasso.simulator_laeufe
+                    SET status = 'failed',
+                        beendet_am = COALESCE(beendet_am, now()),
+                        notiz = 'abgebrochener tick-Lauf unter Advisory Lock bereinigt'
+                    WHERE modus = 'tick' AND status = 'running'
+                    """
+                )
 
         completed_tick_dates = {r[3] for r in tick_rows if str(r[1]) == "completed"}
         if stichtag in completed_tick_dates:
@@ -2739,24 +2837,24 @@ def run_tick(
                 "seed": effective_seed,
             }
         )
-        with app_conn.transaction(), app_conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO inkasso.simulator_laeufe
-                    (modus, status, profil, stichtag, seed, parameter_json)
-                VALUES ('tick', 'running', %s, %s, %s, %s::jsonb)
-                RETURNING lauf_id
-                """,
-                (effective_profile, stichtag, effective_seed, params_json),
-            )
-            row = cur.fetchone()
-            if row is None:
-                raise RuntimeError("INSERT simulator_laeufe lieferte keine lauf_id")
-            lauf_id = int(row[0])
-
         counters = RunCounters()
         try:
+            # Atomare Transaktion: Marker + Fachdaten + Abschluss gemeinsam committen
             with app_conn.transaction(), app_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO inkasso.simulator_laeufe
+                        (modus, status, profil, stichtag, seed, parameter_json)
+                    VALUES ('tick', 'running', %s, %s, %s, %s::jsonb)
+                    RETURNING lauf_id
+                    """,
+                    (effective_profile, stichtag, effective_seed, params_json),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("INSERT simulator_laeufe lieferte keine lauf_id")
+                lauf_id = int(row[0])
+
                 state = load_state_from_db(cur, stichtag)
                 buf = ChangeBuffer()
                 rng = make_day_rng(effective_seed, effective_profile, stichtag)
@@ -2794,17 +2892,26 @@ def run_tick(
             return EXIT_OK
         except Exception as exc:
             dauer_ms = int((time.monotonic() - t0) * 1000)
-            with contextlib.suppress(psycopg.Error):
-                app_conn.rollback()
-            with contextlib.suppress(psycopg.Error):
-                _update_run_row(
-                    app_conn,
-                    lauf_id,
-                    status="failed",
-                    counters=counters,
-                    dauer_ms=dauer_ms,
-                    finished=True,
-                    notiz=str(exc)[:1000],
+            with (
+                contextlib.suppress(psycopg.Error),
+                app_conn.transaction(),
+                app_conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO inkasso.simulator_laeufe
+                        (modus, status, profil, stichtag, seed, beendet_am,
+                         dauer_ms, parameter_json, notiz)
+                    VALUES ('tick', 'failed', %s, %s, %s, now(), %s, %s::jsonb, %s)
+                    """,
+                    (
+                        effective_profile,
+                        stichtag,
+                        effective_seed,
+                        dauer_ms,
+                        params_json,
+                        str(exc)[:1000],
+                    ),
                 )
             print(f"Fehler waehrend tick ({stichtag}): {exc}", file=sys.stderr)
             return EXIT_ERROR

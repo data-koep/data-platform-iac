@@ -839,3 +839,72 @@ def test_flat_shock_free_30_year_dataset_fails_all_macro_checks(clean_db: Conn) 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     # Ohne Makro-Checks ist derselbe Datensatz strukturell gruen
     assert _run_dq_cli("--skip-macro-checks").returncode == 0
+
+
+@pytest.mark.pg_integration
+def test_cross_case_payment_allocation_fails_component_balances_negative(clean_db: Conn) -> None:
+    """Regression: Zahlung auf Akte C, zugeordnet auf Forderung f2 in Akte A2."""
+    with clean_db.transaction(), clean_db.cursor() as cur:
+        ids = _seed_golden_case(cur)
+        cur.execute(
+            """
+            INSERT INTO inkasso.akten
+                (aktenzeichen, mandant_id, schuldner_id, sachbearbeiter_team,
+                 aktenstatus, uebergabe_datum, verjaehrung_datum, risikoklasse)
+            VALUES ('IK-2024-CROSS-C', %s, %s, 'vorgerichtlich_a',
+                    'vorgerichtlich', DATE '2024-05-01', DATE '2027-12-31', 'B')
+            RETURNING akte_id
+            """,
+            (ids["mandant_id"], ids["s1"]),
+        )
+        akte_c_id = _fetch_id(cur)
+
+        # Zahlung haengt an Akte C, Tilgung auf offene Forderung f2 in Akte A2 (Summen passen!)
+        cur.execute(
+            """
+            INSERT INTO inkasso.zahlungen
+                (akte_id, zahlungs_ref, betrag_eur, buchungsdatum, wertstellungsdatum,
+                 zahlungsweg, verwendungszweck, zahlungsstatus)
+            VALUES (%s, 'ZLG-CROSS-CASE', 25.00, DATE '2024-06-05', DATE '2024-06-05',
+                    'ueberweisung', 'Fehlzuordnung ueber Aktengrenze', 'verbucht')
+            RETURNING zahlung_id
+            """,
+            (akte_c_id,),
+        )
+        z_cross_id = _fetch_id(cur)
+
+        cur.execute(
+            """
+            INSERT INTO inkasso.tilgungs_zuordnungen
+                (zahlung_id, forderung_id, tilgungsart, betrag_eur, zugeordnet_am)
+            VALUES (%s, %s, 'hauptforderung', 25.00, DATE '2024-06-05')
+            """,
+            (z_cross_id, ids["f2"]),
+        )
+
+    report = _ro_report(include_macro_checks=False)
+    assert not report.passed
+    assert _failed_names(report) == {"component_balances"}
+    check = _check(report, "component_balances")
+    assert any(s.get("violation_type") == "cross_case_allocation" for s in check.samples)
+    assert _run_dq_cli("--skip-macro-checks").returncode == 1
+
+
+@pytest.mark.pg_integration
+def test_orphaned_storniert_payment_without_rls_fails_rls_mirror_integrity_negative(
+    clean_db: Conn,
+) -> None:
+    """Regression: Zahlung mit Status 'storniert' ohne passende RLS-Gegenbuchung."""
+    with clean_db.transaction(), clean_db.cursor() as cur:
+        ids = _seed_golden_case(cur)
+        cur.execute(
+            "UPDATE inkasso.zahlungen SET zahlungsstatus = 'storniert' WHERE zahlung_id = %s",
+            (ids["z2"],),
+        )
+
+    report = _ro_report(include_macro_checks=False)
+    assert not report.passed
+    assert _failed_names(report) == {"rls_mirror_integrity"}
+    check = _check(report, "rls_mirror_integrity")
+    assert any(s.get("violation_type") == "rls_orphaned_storniert" for s in check.samples)
+    assert _run_dq_cli("--skip-macro-checks").returncode == 1

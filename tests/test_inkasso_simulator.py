@@ -1270,3 +1270,263 @@ def test_full_30_year_mini_profile_bulk_init_size_indexes_sequences_and_dq(
     } <= names
     failed: Mapping[str, str] = {c.name: c.message for c in report.checks if not c.passed}
     assert report.passed, failed
+
+
+# =============================================================================
+# 7. Regressionstests aus Cross-Model-Review (Codex P1/P2)
+# =============================================================================
+
+
+def test_macro_window_coverage_rejects_partial_20_year_range_without_1996_1999() -> None:
+    from simulator.engine import _covers_full_macro_windows
+
+    assert _covers_full_macro_windows(date(1996, 1, 1), date(2026, 1, 1)) is True
+    assert _covers_full_macro_windows(date(1996, 1, 1), date(2025, 12, 31)) is True
+    assert _covers_full_macro_windows(date(2006, 1, 1), date(2026, 1, 1)) is False
+    assert _covers_full_macro_windows(date(1996, 1, 1), date(2024, 12, 31)) is False
+
+
+def test_mid_month_payoff_accrues_interest_before_allocation_and_settles() -> None:
+    from simulator.engine import (
+        AkteState,
+        ChangeBuffer,
+        DebtorState,
+        ForderungState,
+        RunCounters,
+        SimulationState,
+        _record_payment,
+    )
+
+    state = SimulationState()
+    addr = DebtorAddressRecord(
+        adresse_id=1,
+        schuldner_id=1,
+        strasse="Testweg",
+        hausnummer="1",
+        plz="10115",
+        ort="Berlin",
+        gueltig_ab=date(2024, 1, 1),
+        gueltig_bis=None,
+        ist_aktuell=True,
+    )
+    state.debtors_by_id[1] = DebtorState(
+        schuldner_id=1,
+        schuldner_typ="privatperson",
+        risikoklasse="B",
+        current_address=addr,
+    )
+    ledger = ForderungLedger(
+        forderung_id=1,
+        ursprungsbetrag_eur=D("1000.00"),
+        verzugszinsen_eur=D("0.00"),
+    )
+    akte = AkteState(
+        akte_id=1,
+        aktenzeichen="IK-2024-00000001",
+        mandant_id=1,
+        schuldner_id=1,
+        sachbearbeiter_team="vorgerichtlich_a",
+        aktenstatus="vorgerichtlich",
+        uebergabe_datum=date(2024, 1, 1),
+        verjaehrung_datum=date(2027, 12, 31),
+        risikoklasse="B",
+        forderungen=[
+            ForderungState(
+                forderung_id=1,
+                akte_id=1,
+                rechnungs_nr="RE-1",
+                forderungsart="warenlieferung",
+                rechnungsdatum=date(2023, 12, 1),
+                faelligkeitsdatum=date(2023, 12, 15),
+                verzug_seit=date(2023, 12, 16),
+                ledger=ledger,
+            )
+        ],
+    )
+    buf = ChangeBuffer()
+    counters = RunCounters()
+
+    # Zahlung am 16. Januar (15 Tage zu 8.62 % p.a. auf 1000 EUR = 3.54 EUR)
+    expected_interest = compute_verzugszinsen(
+        D("1000.00"), date(2024, 1, 1), date(2024, 1, 16), "privatperson"
+    )
+    assert expected_interest == D("3.54")
+
+    settled = _record_payment(
+        state,
+        akte,
+        date(2024, 1, 16),
+        D("1000.00"),
+        zahlungsweg="ueberweisung",
+        zahlungsplan_id=None,
+        verwendungszweck="Vollzahlung",
+        buf=buf,
+        counters=counters,
+        full_payoff=True,
+    )
+    assert settled is True
+    assert ledger.verzugszinsen_eur == D("3.54")
+    assert ledger.restbetrag_eur == ZERO
+    assert akte.aktenstatus == "abgeschlossen_bezahlt"
+    assert akte.last_interest_event_date == date(2024, 1, 16)
+
+
+def test_installment_plan_evaluates_erste_rate_am_even_when_day_differs() -> None:
+    from simulator.engine import (
+        AkteState,
+        ChangeBuffer,
+        DebtorState,
+        ForderungState,
+        MandantRecord,
+        RunCounters,
+        SimulationState,
+        ZahlungsplanState,
+        _process_installment_plans,
+        make_day_rng,
+    )
+
+    state = SimulationState()
+    state.register_mandant(
+        MandantRecord(
+            mandant_id=1,
+            mandant_nr="MND-001",
+            firmenname="Test GmbH",
+            branche="e_commerce",
+            vertragsmodell="erfolgshonorar",
+            erfolgshonorar_prozent=D("12.00"),
+            mahnfrist_tage=14,
+            aktiv=True,
+        )
+    )
+    addr = DebtorAddressRecord(
+        adresse_id=1,
+        schuldner_id=1,
+        strasse="Testweg",
+        hausnummer="1",
+        plz="10115",
+        ort="Berlin",
+        gueltig_ab=date(2024, 1, 1),
+        gueltig_bis=None,
+        ist_aktuell=True,
+    )
+    state.debtors_by_id[1] = DebtorState(
+        schuldner_id=1,
+        schuldner_typ="privatperson",
+        risikoklasse="A",
+        current_address=addr,
+    )
+    plan = ZahlungsplanState(
+        zahlungsplan_id=1,
+        akte_id=1,
+        vereinbart_am=date(2024, 1, 10),
+        gesamtbetrag_eur=D("300.00"),
+        raten_anzahl=3,
+        ratenbetrag_eur=D("100.00"),
+        faelligkeitstag_im_monat=10,
+        erste_rate_am=date(2024, 1, 17),
+    )
+    akte = AkteState(
+        akte_id=1,
+        aktenzeichen="IK-2024-00000001",
+        mandant_id=1,
+        schuldner_id=1,
+        sachbearbeiter_team="ratenzahlung",
+        aktenstatus="ratenzahlung",
+        uebergabe_datum=date(2024, 1, 1),
+        verjaehrung_datum=date(2027, 12, 31),
+        risikoklasse="A",
+        forderungen=[
+            ForderungState(
+                forderung_id=1,
+                akte_id=1,
+                rechnungs_nr="RE-1",
+                forderungsart="warenlieferung",
+                rechnungsdatum=date(2023, 12, 1),
+                faelligkeitsdatum=date(2023, 12, 15),
+                verzug_seit=date(2023, 12, 16),
+                ledger=ForderungLedger(forderung_id=1, ursprungsbetrag_eur=D("300.00")),
+            )
+        ],
+        active_plan=plan,
+    )
+    state.open_akten[1] = akte
+    buf = ChangeBuffer()
+    counters = RunCounters()
+    closed: list[int] = []
+
+    _process_installment_plans(
+        state,
+        date(2024, 1, 17),
+        make_day_rng(1, "mini", date(2024, 1, 17)),
+        buf,
+        counters,
+        closed,
+    )
+    assert counters.neue_zahlungen == 1 or plan.verpasste_raten_folge == 1
+
+
+@pytest.mark.pg_integration
+def test_interrupted_running_tick_recovers_without_reset_and_preserves_history(
+    clean_db: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    """Regression: verwaister 'running'-Tick blockiert Folgelauf nicht und schuetzt Historie."""
+    _assert_exit(_bulk_init(date(2024, 1, 1), date(2024, 1, 10)), 0)
+    before_counts = _row_counts(clean_db)
+    assert before_counts["akten"] > 0
+
+    with clean_db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO inkasso.simulator_laeufe (modus, status, profil, stichtag, seed)
+            VALUES ('tick', 'running', 'mini', DATE '2024-01-11', 123)
+            """
+        )
+
+    _assert_exit(_tick(date(2024, 1, 11)), 0)
+    after_counts = _row_counts(clean_db)
+    assert after_counts["akten"] >= before_counts["akten"]
+
+    laeufe = _laeufe(clean_db)
+    assert ("tick", "failed", date(2024, 1, 11)) in laeufe
+    assert ("tick", "completed", date(2024, 1, 11)) in laeufe
+
+
+@pytest.mark.pg_integration
+def test_bulk_init_preflight_bad_admin_credentials_leaves_db_unblocked(
+    clean_db: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    """Regression: fehlende/falsche Admin-Credentials scheitern im Pre-Flight ohne DB-Mutation."""
+    bad_env = _sim_env()
+    wrong_val = f"invalid_{bad_env['INKASSO_ADMIN_PASSWORD']}"
+    bad_env["INKASSO_ADMIN_PASSWORD"] = wrong_val
+    bad_env["POSTGRES_PASSWORD"] = wrong_val
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simulator",
+            "bulk-init",
+            "--profile",
+            "mini",
+            "--start-date",
+            "2024-01-01",
+            "--end-date",
+            "2024-01-05",
+            "--seed",
+            "123",
+            "--dq-script",
+            str(DQ_SCRIPT),
+        ],
+        cwd=STACK_DIR,
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    _assert_exit(proc, 1)
+    assert _laeufe(clean_db) == []
+    assert all(n == 0 for n in _row_counts(clean_db).values())
+
+    # Danach laeuft bulk-init mit gueltigen Credentials ohne admin-reset sofort sauber durch
+    _assert_exit(_bulk_init(date(2024, 1, 1), date(2024, 1, 5)), 0)

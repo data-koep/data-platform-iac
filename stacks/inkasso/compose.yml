@@ -75,6 +75,36 @@ services:
     networks:
       - de-platform
 
+  inkasso-sim-init:
+    image: homelab-inkasso-sim:0.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles:
+      - sim-init
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    mem_limit: 1g
+    env_file:
+      - path: .env.sim
+        required: false
+      - path: .env.pg
+        required: false
+      - path: .env.ro
+        required: false
+    environment:
+      TZ: Europe/Berlin
+      INKASSO_PG_HOST: inkasso-pg
+      INKASSO_PG_PORT: "5432"
+    networks:
+      - de-platform
+
 networks:
   de-platform:
     external: true
