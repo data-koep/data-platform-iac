@@ -12,6 +12,7 @@ und erzwingt bei HIGH / CRITICAL:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import posixpath
 import re
@@ -202,12 +203,33 @@ def has_filled_evidence(pr_body: str) -> bool:
     return bool(meaningful_lines) and total_chars >= _MIN_EVIDENCE_CHARS
 
 
-def has_current_ai_review(comments_text: str, head_sha: str) -> bool:
-    """Prüft, ob ein AI-Review-Kommentar exakt für den aktuellen `head_sha` vorliegt."""
+def _iter_comment_bodies(comments: str | Sequence[str]) -> list[str]:
+    """Zerlegt Bot-Kommentare robust (JSON-Liste aus CI oder einzelner Kommentar-String)."""
+    if not isinstance(comments, str):
+        return [str(item) for item in comments if str(item).strip()]
+    stripped = comments.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                return [item for item in parsed if item.strip()]
+        except json.JSONDecodeError:
+            pass
+    return [comments]
+
+
+def has_current_ai_review(comments_text: str | Sequence[str], head_sha: str) -> bool:
+    """Prüft ausschließlich die erste nicht-leere Zeile jedes Bot-Kommentars auf den SHA-Marker."""
     clean_sha = head_sha.strip().lower()
     if len(clean_sha) < 7:
         return False
-    for match in _AI_REVIEW_MARKER_RE.finditer(comments_text):
+    for comment in _iter_comment_bodies(comments_text):
+        first_line = next((line.strip() for line in comment.splitlines() if line.strip()), "")
+        match = _AI_REVIEW_MARKER_RE.fullmatch(first_line)
+        if not match:
+            continue
         reviewed_sha = match.group(1).lower()
         if clean_sha == reviewed_sha or clean_sha.startswith(reviewed_sha):
             return True
@@ -240,7 +262,7 @@ def evaluate_pr(
     labels: Iterable[str],
     *,
     head_sha: str = "",
-    review_comments: str = "",
+    review_comments: str | Sequence[str] = "",
 ) -> GateResult:
     """Bewertet einen PR deterministisch anhand von Pfaden, PR-Evidenz/Review und Labels."""
     risk_level, matched = classify_paths(changed_paths)
@@ -298,14 +320,23 @@ def evaluate_pr(
     )
 
 
-def _git_changed_files(base_ref: str) -> list[str]:
+def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
+    """Liefert alle geänderten Repo-Pfade unverändert (--no-renames, --no-relative, NUL-Bytes)."""
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        [
+            "git",
+            "diff",
+            "--no-renames",
+            "--no-relative",
+            "--name-only",
+            "-z",
+            f"{base_ref}...HEAD",
+        ],
+        cwd=cwd,
         capture_output=True,
-        text=True,
         check=True,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [os.fsdecode(path) for path in proc.stdout.split(b"\0") if path]
 
 
 def format_summary(result: GateResult) -> str:
@@ -366,7 +397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    changed = list(args.files) if args.files is not None else _git_changed_files(args.base_ref)
+    changed = list(args.files) if args.files is not None else git_changed_files(args.base_ref)
     if args.pr_body_file is not None:
         pr_body = args.pr_body_file.read_text(encoding="utf-8")
     else:

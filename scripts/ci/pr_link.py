@@ -22,6 +22,26 @@ _GITHUB_REMOTE_RE = re.compile(
 
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
+_VM103_DEPLOY_PREFIXES: tuple[str, ...] = ("ansible/", "stacks/", "dbt/", "dagu/")
+_VM103_DEPLOY_BASENAME_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),
+    re.compile(r"^dockerfile(?:\..+)?$", re.IGNORECASE),
+)
+
+
+def find_vm103_deploy_paths(changed_files: Sequence[str]) -> list[str]:
+    """Ermittelt VM-103-Deploy-Pfade, die laut ADR 0001 nicht per Merge schließen dürfen."""
+    hits: list[str] = []
+    for raw in changed_files:
+        norm = rg.normalize_path(raw)
+        if not norm:
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        if any(norm.startswith(pref) for pref in _VM103_DEPLOY_PREFIXES) or any(
+            pat.search(base) for pat in _VM103_DEPLOY_BASENAME_RES
+        ):
+            hits.append(norm)
+    return sorted(set(hits))
 
 
 def parse_github_repo(remote_url: str) -> str:
@@ -45,8 +65,13 @@ def build_pr_body(
     risk_level: rg.RiskLevel,
     verification: str,
     learning_logged: bool = False,
+    closes: bool = False,
 ) -> str:
-    issue_line = f"Closes #{issue}" if issue else "<!-- Closes #... -->"
+    if issue:
+        issue_keyword = "Closes" if closes else "Refs"
+        issue_line = f"{issue_keyword} #{issue}"
+    else:
+        issue_line = "<!-- Refs #... -->"
     log_box = (
         "- [x] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` "
         "(im Diff enthalten)\n"
@@ -83,9 +108,14 @@ def build_compare_url(
     return f"https://github.com/{repo}/compare/{base_branch}...{head_branch}?{query}"
 
 
-def _git_stdout(args: Sequence[str]) -> str:
-    proc = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+def _git_stdout(args: Sequence[str], *, cwd: str | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
     return proc.stdout.strip()
+
+
+def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
+    """Delegiert an die zentrale NUL-getrennte Git-Pfaderfassung aus risk_gate."""
+    return rg.git_changed_files(base_ref, cwd=cwd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -94,6 +124,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--summary", required=True, help="Kurze 1-Satz-Beschreibung")
     parser.add_argument("--verification", required=True, help="Lokaler red-to-green Nachweis")
     parser.add_argument("--issue", default=None, help="Issue-Nummer (ohne #)")
+    parser.add_argument(
+        "--closes",
+        action="store_true",
+        help="Schreibt 'Closes #<issue>' statt Standard 'Refs #<issue>' (nur ohne VM-103-Deploy)",
+    )
     parser.add_argument(
         "--mode",
         default="KI-Entwurf nach Spec (IaC / CI / Boilerplate / Test-Gerüste)",
@@ -105,11 +140,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     remote_url = _git_stdout(["remote", "get-url", "origin"])
     repo = parse_github_repo(remote_url)
     branch = _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"])
-    changed = [
-        line.strip()
-        for line in _git_stdout(["diff", "--name-only", f"origin/{args.base}...HEAD"]).splitlines()
-        if line.strip()
-    ]
+    changed = git_changed_files(f"origin/{args.base}")
+    if args.closes:
+        deploy_hits = find_vm103_deploy_paths(changed)
+        if deploy_hits:
+            preview = ", ".join(deploy_hits[:5])
+            parser.error(
+                "`--closes` ist bei VM-103-Deploy-Pfaden unzulässig (ADR 0001: 2-stufiges "
+                f"red-to-green, stattdessen Standard `Refs #` nutzen): {preview}"
+            )
     risk_level, _ = rg.classify_paths(changed)
     body = build_pr_body(
         issue=args.issue,
@@ -118,6 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         risk_level=risk_level,
         verification=args.verification,
         learning_logged=learning_logs_updated(changed),
+        closes=args.closes,
     )
     url = build_compare_url(
         repo=repo,

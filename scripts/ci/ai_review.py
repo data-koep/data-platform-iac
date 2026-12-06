@@ -33,7 +33,7 @@ RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
 FALLBACK_ONLY_HTTP_CODES: frozenset[int] = frozenset({404, 429})
 RETRY_DELAYS_S: tuple[float, ...] = (2.0,)
 DEFAULT_TIMEOUT_S = 35
-MAX_DIFF_CHARS = 60_000
+MAX_DIFF_CHARS = 180_000
 DIFF_EXCLUDED_FILES = frozenset({"uv.lock"})
 COMMENT_MARKER_PREFIX = "<!-- ai-cross-model-review:sha="
 
@@ -57,13 +57,17 @@ _SYSTEM_PROMPT = (
 )
 
 
-def review_marker(head_sha: str) -> str:
-    return f"{COMMENT_MARKER_PREFIX}{head_sha.strip().lower()} -->"
+def review_marker(head_sha: str, *, truncated: bool = False) -> str:
+    clean_sha = head_sha.strip().lower()
+    if truncated:
+        return f"{COMMENT_MARKER_PREFIX}{clean_sha};coverage=partial -->"
+    return f"{COMMENT_MARKER_PREFIX}{clean_sha} -->"
 
 
-def _git_output(args: Sequence[str]) -> str:
+def _git_output(args: Sequence[str], *, cwd: str | None = None) -> str:
     proc = subprocess.run(
         ["git", *args],
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=True,
@@ -71,18 +75,32 @@ def _git_output(args: Sequence[str]) -> str:
     return proc.stdout
 
 
-def collect_filtered_diff(base_ref: str, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, bool]:
-    """Erstellt ein kompaktes Diff ohne Lockfiles und kürzt deterministisch bei `max_chars`."""
-    changed = [
-        p.strip()
-        for p in _git_output(["diff", "--name-only", f"{base_ref}...HEAD"]).splitlines()
-        if p.strip()
-    ]
+def collect_filtered_diff(
+    base_ref: str,
+    max_chars: int = MAX_DIFF_CHARS,
+    *,
+    cwd: str | None = None,
+) -> tuple[str, bool]:
+    """Erstellt kompaktes Diff ohne Lockfiles (NUL-sicher, --no-relative) und prüft Limit."""
+    changed = rg.git_changed_files(base_ref, cwd=cwd)
     included = [p for p in changed if Path(p).name not in DIFF_EXCLUDED_FILES]
     if not included:
         return "(Nur Lockfile-/Metadaten-Änderungen im Diff.)", False
 
-    raw_diff = _git_output(["diff", "--unified=3", f"{base_ref}...HEAD", "--", *included])
+    pathspecs = [f":(top,literal){p}" for p in included]
+    raw_diff = _git_output(
+        [
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-relative",
+            "--unified=3",
+            f"{base_ref}...HEAD",
+            "--",
+            *pathspecs,
+        ],
+        cwd=cwd,
+    )
     if len(raw_diff) <= max_chars:
         return raw_diff, False
     truncated = (
@@ -225,22 +243,51 @@ def format_review_comment(
     risk_level: rg.RiskLevel,
     model: str,
     review_body: str,
-    truncated: bool,
 ) -> str:
     short_sha = head_sha[:10]
     required_label = "verified:critical" if risk_level == "CRITICAL" else "verified:high"
-    trunc_note = " *(Diff gekürzt)*" if truncated else ""
     header = (
-        f"### Automatisches Cross-Model-Review "
-        f"(`{risk_level}` · `{model}` · Commit `{short_sha}`){trunc_note}"
+        f"### Automatisches Cross-Model-Review (`{risk_level}` · `{model}` · Commit `{short_sha}`)"
+    )
+    footer = (
+        f"_Nächster Schritt für den Menschen:_ Befunde prüfen und bei Freigabe das Label "
+        f"`{required_label}` setzen (Risk Gate wird danach in ~10 Sek. grün).\n"
     )
     return (
-        f"{review_marker(head_sha)}\n"
+        f"{review_marker(head_sha, truncated=False)}\n"
         f"{header}\n\n"
         f"{review_body.strip()}\n\n"
         f"---\n"
-        f"_Nächster Schritt für den Menschen:_ Befunde prüfen und bei Freigabe das Label "
-        f"`{required_label}` setzen (Risk Gate wird danach in ~10 Sek. grün).\n"
+        f"{footer}"
+    )
+
+
+def format_truncated_diff_comment(
+    *,
+    head_sha: str,
+    risk_level: rg.RiskLevel,
+    changed_files: Sequence[str],
+    max_chars: int = MAX_DIFF_CHARS,
+) -> str:
+    """Deterministischer Fail-Closed-Hinweis bei zu großem Diff (kein unvollständiger LLM-Call)."""
+    short_sha = head_sha[:10]
+    required_label = "verified:critical" if risk_level == "CRITICAL" else "verified:high"
+    return (
+        f"{review_marker(head_sha, truncated=True)}\n"
+        f"### ⚠️ TEIL-REVIEW ABGEBROCHEN (Diff zu groß) – Cross-Model-Review "
+        f"(`{risk_level}` · Commit `{short_sha}`)\n\n"
+        f"> **⚠️ KEIN AUTOMATISCHES URTEIL:** Der gefilterte Diff über {len(changed_files)} "
+        f"Dateien überschreitet das Limit von `{max_chars:,}` Zeichen. Um trügerische "
+        "Nullurteile oder fehlende Befunde auszuschließen, wurde kein unvollständiger "
+        "LLM-Review-Aufruf ausgeführt. Das Risk Gate wertet diesen Kommentar nicht als "
+        "vollständiges Bot-Review.\n\n"
+        "## Verdict\n"
+        "Critical/High Findings: UNVOLLSTÄNDIG "
+        "(Diff überschreitet Limit – vollständiges manuelles Review erforderlich)\n\n"
+        "---\n"
+        "_Nächster Schritt für den Menschen:_ PR nach Möglichkeit verkleinern oder ein "
+        "vollständiges Cross-Model-Review ohne Kürzung durchführen (z. B. `@codex review` "
+        f"oder frischer `code-review`-Chat) und erst danach `{required_label}` setzen.\n"
     )
 
 
@@ -274,15 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--files", nargs="*", default=None, help="Explizite Dateiliste (Tests)")
     args = parser.parse_args(argv)
 
-    changed = (
-        list(args.files)
-        if args.files is not None
-        else [
-            line.strip()
-            for line in _git_output(["diff", "--name-only", f"{args.base_ref}...HEAD"]).splitlines()
-            if line.strip()
-        ]
-    )
+    changed = list(args.files) if args.files is not None else rg.git_changed_files(args.base_ref)
     risk_level, _ = rg.classify_paths(changed)
     if risk_level in {"LOW", "STANDARD"}:
         sys.stdout.write(
@@ -296,6 +335,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write("GEMINI_API_KEY nicht gesetzt – Hinweis-Kommentar erzeugt.\n")
         return 0
 
+    diff_text, truncated = collect_filtered_diff(args.base_ref)
+    if truncated:
+        comment = format_truncated_diff_comment(
+            head_sha=args.head_sha,
+            risk_level=risk_level,
+            changed_files=changed,
+        )
+        args.output_file.write_text(comment, encoding="utf-8")
+        sys.stdout.write(
+            f"Diff überschreitet {MAX_DIFF_CHARS} Zeichen – kein LLM-Aufruf, "
+            f"Fail-Closed-Hinweis erzeugt (Commit {args.head_sha[:10]}).\n"
+        )
+        return 0
+
     models = resolve_model_candidates(os.environ.get("GEMINI_REVIEW_MODEL", ""))
     pr_body = (
         args.pr_body_file.read_text(encoding="utf-8")
@@ -304,7 +357,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     agents_path = Path("AGENTS.md")
     agents_md = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
-    diff_text, truncated = collect_filtered_diff(args.base_ref)
     prompt = build_user_prompt(
         risk_level=risk_level,
         changed_files=changed,
@@ -329,7 +381,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         risk_level=risk_level,
         model=used_model,
         review_body=review_text,
-        truncated=truncated,
     )
     args.output_file.write_text(comment, encoding="utf-8")
     sys.stdout.write(f"Review erfolgreich erzeugt ({used_model}, Commit {args.head_sha[:10]}).\n")
