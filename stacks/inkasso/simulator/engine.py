@@ -1415,7 +1415,7 @@ def resolve_ro_pg_config() -> PgRoleConfig:
     )
 
 
-def _connect(cfg: PgRoleConfig, *, autocommit: bool = False) -> psycopg.Connection[tuple[Any, ...]]:
+def _connect(cfg: PgRoleConfig, *, autocommit: bool = True) -> psycopg.Connection[tuple[Any, ...]]:
     return psycopg.connect(
         host=cfg.host,
         port=cfg.port,
