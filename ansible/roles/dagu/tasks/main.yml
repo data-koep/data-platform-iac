@@ -17,10 +17,14 @@
   ansible.builtin.assert:
     that:
       - dagu_auth_username | string | trim | length > 0
-      - dagu_auth_password | string | length >= 12
+      - dagu_auth_password | string | trim | length >= 12
+      - (dagu_auth_password | string) == (dagu_auth_password | string | trim)
+      - (dagu_auth_password | string | lower) != 'change_me_dagu_basic_auth_password'
+      - not ((dagu_auth_password | string | lower) is match('^change_me'))
     fail_msg: >-
       DAGU_BASIC_AUTH_PASSWORD muss in der lokalen .env (0600) mit mindestens
-      12 Zeichen gesetzt sein (Issue #4: authentifizierte Dagu-UI mit 0400-Secret).
+      12 Nicht-Leerzeichen ohne Beispiel-/change_me-Platzhalter gesetzt sein
+      (Issue #4: authentifizierte Dagu-UI mit 0400-Secret).
     quiet: true
   no_log: true
 
@@ -89,6 +93,7 @@
     - "{{ dagu_suspend_flags_dir }}"
     - "{{ dagu_artifact_dir }}"
     - "{{ dagu_event_store_dir }}"
+    - "{{ dagu_wiki_dir }}"
     - "{{ dagu_log_dir }}"
     - "{{ dagu_admin_logs_dir }}"
 
@@ -247,6 +252,16 @@
         ) | unique | sort
       }}
 
+- name: Controller-DAG-Quellverzeichnis vor Deploy und Pruning validieren
+  ansible.builtin.assert:
+    that:
+      - dagu_dags_src is directory
+      - (dagu_source_dag_paths | length) > 0
+    fail_msg: >-
+      Controller-DAG-Quellverzeichnis '{{ dagu_dags_src }}' fehlt oder enthaelt keine
+      *.yaml/*.yml-Dateien – Abbruch vor Deploy/Pruning zum Schutz aktiver Jobs.
+    quiet: true
+
 - name: Dagu-DAG-Definitionen deployen
   ansible.builtin.copy:
     src: "{{ item }}"
@@ -378,7 +393,7 @@
       }}
   when: dagu_tailscale_serve_enabled | bool
 
-- name: Tailscale-Verbindungsstatus und MagicDNS-Name auswerten
+- name: Tailscale-Verbindungsstatus, MagicDNS-Name und HTTPS-Zertifikatsbereitschaft auswerten
   ansible.builtin.set_fact:
     dagu_tailscale_running: >-
       {{ dagu_tailscale_status_json.get('BackendState', '') == 'Running' }}
@@ -386,6 +401,18 @@
       {{
         (dagu_tailscale_status_json.get('Self', {}).get('DNSName', ''))
         | regex_replace('\.$', '')
+      }}
+    dagu_tailscale_cert_domains: >-
+      {{ dagu_tailscale_status_json.get('CertDomains', []) | default([], true) }}
+  when: dagu_tailscale_serve_enabled | bool
+
+- name: Tailscale-HTTPS-Zertifikatsbereitschaft ableiten
+  ansible.builtin.set_fact:
+    dagu_tailscale_https_ready: >-
+      {{
+        (dagu_tailscale_running | default(false) | bool)
+        and (dagu_tailscale_dns_name | default('') | length) > 0
+        and (dagu_tailscale_dns_name in (dagu_tailscale_cert_domains | default([])))
       }}
   when: dagu_tailscale_serve_enabled | bool
 
@@ -402,14 +429,27 @@
     - not (dagu_tailscale_running | default(false) | bool)
       or (dagu_tailscale_dns_name | default('') | length) == 0
 
+- name: Tailscale HTTPS-Zertifikatsbereitschaft pruefen wenn Tailscale verbunden ist
+  ansible.builtin.assert:
+    that:
+      - dagu_tailscale_https_ready | default(false) | bool
+    fail_msg: >-
+      Tailscale ist verbunden ({{ dagu_tailscale_dns_name }}), aber HTTPS-Zertifikate sind
+      im Tailnet fuer diesen Node nicht aktiv (CertDomains={{ dagu_tailscale_cert_domains }}).
+      Bitte MagicDNS + HTTPS Certificates in der Tailscale Admin Console aktivieren (Issue #4).
+    quiet: true
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_running | default(false) | bool
+    - (dagu_tailscale_dns_name | default('') | length) > 0
+
 - name: Aktiven Tailscale-Daemon fuer HTTPS-Serve beim Apply sicherstellen
   ansible.builtin.assert:
     that:
-      - dagu_tailscale_running | default(false) | bool
-      - (dagu_tailscale_dns_name | default('') | length) > 0
+      - dagu_tailscale_https_ready | default(false) | bool
     fail_msg: >-
-      Tailscale muss aktiv und mit MagicDNS verbunden sein, um den Tailnet-only
-      HTTPS-Endpunkt fuer Dagu bereitzustellen (Issue #4).
+      Tailscale muss aktiv, mit MagicDNS verbunden und fuer HTTPS-Zertifikate freigeschaltet
+      sein, um den Tailnet-only HTTPS-Endpunkt fuer Dagu bereitzustellen (Issue #4).
     quiet: true
   when:
     - not ansible_check_mode
@@ -429,7 +469,7 @@
   check_mode: false
   when:
     - dagu_tailscale_serve_enabled | bool
-    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_https_ready | default(false) | bool
 
 - name: Tailscale-Serve-Konvergenz pruefen (strikt Tailnet-only, kein Funnel)
   ansible.builtin.set_fact:
@@ -445,15 +485,30 @@
       }}
   when:
     - dagu_tailscale_serve_enabled | bool
-    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_https_ready | default(false) | bool
 
-- name: Tailscale-Serve- und Funnel-Status ableiten
+- name: Tailscale-Serve-, Funnel- und Fremd-Funnel-Status ableiten
   ansible.builtin.set_fact:
     dagu_tailscale_funnel_active: >-
       {{
         dagu_tailscale_serve_json.get('AllowFunnel', {})
         .get(dagu_tailscale_serve_hostport, false) | bool
       }}
+    dagu_tailscale_foreign_funnel_endpoints: >-
+      {%- set hits = [] -%}
+      {%- set allow_funnel = dagu_tailscale_serve_json.get('AllowFunnel', {}) or {} -%}
+      {%- set web_map = dagu_tailscale_serve_json.get('Web', {}) or {} -%}
+      {%- for hp, enabled in allow_funnel.items() -%}
+        {%- if enabled and hp != dagu_tailscale_serve_hostport -%}
+          {%- set handlers = (web_map.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
+          {%- for _mount, cfg in handlers.items() -%}
+            {%- if (cfg.get('Proxy', '') | string) == dagu_tailscale_serve_target -%}
+              {%- set _ = hits.append(hp) -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ hits | unique | sort }}
     dagu_tailscale_serve_configured: >-
       {{
         (
@@ -471,7 +526,20 @@
       }}
   when:
     - dagu_tailscale_serve_enabled | bool
-    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_https_ready | default(false) | bool
+
+- name: Fremde Funnel-Endpunkte auf das Dagu-Backend ablehnen (Public-Internet-Schutz)
+  ansible.builtin.assert:
+    that:
+      - (dagu_tailscale_foreign_funnel_endpoints | default([]) | length) == 0
+    fail_msg: >-
+      Oeffentliche Tailscale-Funnel-Routen auf Dagu-Backend ({{ dagu_tailscale_serve_target }})
+      auf fremden Ports erkannt: {{ dagu_tailscale_foreign_funnel_endpoints }}.
+      Bitte diese Funnel-Endpunkte manuell entfernen, ohne andere Dienste zu stoeren (Issue #4).
+    quiet: true
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_https_ready | default(false) | bool
 
 - name: Ausstehende Tailscale-HTTPS-Serve-Konfiguration im Check-Mode melden
   ansible.builtin.debug:
@@ -483,22 +551,79 @@
   when:
     - ansible_check_mode
     - dagu_tailscale_serve_enabled | bool
-    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_https_ready | default(false) | bool
     - not (dagu_tailscale_serve_configured | default(false) | bool)
       or (dagu_tailscale_funnel_active | default(false) | bool)
 
 - name: Tailscale HTTPS-Serve fuer Dagu konfigurieren (nur Tailnet, loescht Funnel-Flag)
   ansible.builtin.command:
     argv:
+      - timeout
+      - "30"
       - "{{ dagu_tailscale_bin_path }}"
       - serve
       - --bg
       - "--https={{ dagu_tailscale_serve_https_port }}"
       - "{{ dagu_tailscale_serve_target }}"
+  register: dagu_tailscale_serve_apply
   changed_when: true
   when:
     - not ansible_check_mode
     - dagu_tailscale_serve_enabled | bool
-    - dagu_tailscale_running | default(false) | bool
+    - dagu_tailscale_https_ready | default(false) | bool
     - not (dagu_tailscale_serve_configured | default(false) | bool)
       or (dagu_tailscale_funnel_active | default(false) | bool)
+
+- name: Tailscale-Serve-Konfiguration nach Apply verifizieren
+  ansible.builtin.command:
+    argv:
+      - "{{ dagu_tailscale_bin_path }}"
+      - serve
+      - status
+      - --json
+  register: dagu_tailscale_serve_post
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - dagu_tailscale_serve_apply is changed
+
+- name: Tailscale-Serve-Postcondition auswerten
+  ansible.builtin.set_fact:
+    dagu_tailscale_serve_post_json: >-
+      {{
+        (dagu_tailscale_serve_post.stdout | from_json)
+        if (
+          (dagu_tailscale_serve_post.rc | default(1)) == 0
+          and (dagu_tailscale_serve_post.stdout | default('', true) | trim | length) > 0
+        )
+        else {}
+      }}
+  when:
+    - not ansible_check_mode
+    - dagu_tailscale_serve_apply is changed
+
+- name: Tailscale HTTPS-Serve Postcondition sicherstellen (Tailnet-only aktiv, kein Funnel)
+  ansible.builtin.assert:
+    that:
+      - >-
+        dagu_tailscale_serve_post_json.get('TCP', {})
+        .get(dagu_tailscale_serve_https_port | string, {})
+        .get('HTTPS', false) | bool
+      - >-
+        dagu_tailscale_serve_post_json.get('Web', {})
+        .get(dagu_tailscale_serve_hostport, {})
+        .get('Handlers', {})
+        .get('/', {})
+        .get('Proxy', '') == dagu_tailscale_serve_target
+      - >-
+        not (
+          dagu_tailscale_serve_post_json.get('AllowFunnel', {})
+          .get(dagu_tailscale_serve_hostport, false) | bool
+        )
+    fail_msg: >-
+      Tailscale HTTPS-Serve Postcondition fehlgeschlagen: Proxy {{ dagu_tailscale_serve_hostport }}
+      -> {{ dagu_tailscale_serve_target }} (ohne Funnel) ist nach Apply nicht aktiv.
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - dagu_tailscale_serve_apply is changed

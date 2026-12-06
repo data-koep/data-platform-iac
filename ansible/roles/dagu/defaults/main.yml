@@ -20,9 +20,10 @@ dagu_dags_dir: "{{ dagu_config_dir }}/dags"
 dagu_docker_config_dir: "{{ dagu_config_dir }}/docker-config"
 dagu_state_dir: /var/lib/dagu
 dagu_data_dir: "{{ dagu_state_dir }}/data"
-dagu_suspend_flags_dir: "{{ dagu_state_dir }}/suspend"
-dagu_artifact_dir: "{{ dagu_state_dir }}/artifacts"
+dagu_suspend_flags_dir: "{{ dagu_data_dir }}/suspend"
+dagu_artifact_dir: "{{ dagu_data_dir }}/artifacts"
 dagu_event_store_dir: "{{ dagu_state_dir }}/events"
+dagu_wiki_dir: "{{ dagu_state_dir }}/wiki"
 dagu_log_dir: /var/log/dagu
 dagu_admin_logs_dir: "{{ dagu_log_dir }}/admin"
 dagu_systemd_unit_path: /etc/systemd/system/dagu.service

@@ -620,6 +620,34 @@ def check_dagu_config_hardening(
         if not inkasso_q or inkasso_q[0].get("max_concurrency") != 1:
             errors.append(f"{rel_path}: Queue `inkasso` mit `max_concurrency: 1` erforderlich")
 
+    paths = data.get("paths")
+    if not isinstance(paths, dict):
+        errors.append(f"{rel_path}: `paths`-Block fehlt")
+    else:
+        dags_dir = str(paths.get("dags_dir", "")).strip().rstrip("/")
+        data_dir = str(paths.get("data_dir", "")).strip().rstrip("/")
+        wiki_dir = str(paths.get("wiki_dir", "")).strip().rstrip("/")
+        suspend_dir = str(paths.get("suspend_flags_dir", "")).strip().rstrip("/")
+        if not wiki_dir:
+            errors.append(
+                f"{rel_path}: `paths.wiki_dir` muss explizit unter schreibbarem State liegen "
+                "(sonst schlaegt Dagu unter ProtectSystem=strict in dags_dir/wiki fehl)"
+            )
+        elif dags_dir and (wiki_dir == dags_dir or wiki_dir.startswith(dags_dir + "/")):
+            errors.append(
+                f"{rel_path}: `paths.wiki_dir` (`{wiki_dir}`) darf nicht in Read-Only "
+                f"`dags_dir` (`{dags_dir}`) liegen"
+            )
+        elif not wiki_dir.startswith("/var/lib/dagu/"):
+            errors.append(
+                f"{rel_path}: `paths.wiki_dir` (`{wiki_dir}`) muss unter `/var/lib/dagu/` liegen"
+            )
+        if suspend_dir and data_dir and not suspend_dir.startswith(data_dir + "/"):
+            errors.append(
+                f"{rel_path}: `paths.suspend_flags_dir` (`{suspend_dir}`) muss unter "
+                f"`paths.data_dir` (`{data_dir}`) liegen"
+            )
+
     return errors
 
 
@@ -707,22 +735,34 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
             if not isinstance(argv, list):
                 continue
             tokens = [str(_resolve_value(tok, ctx)).strip() for tok in argv]
-            is_tailscale = bool(tokens) and Path(tokens[0]).name == "tailscale"
-            if is_tailscale and len(tokens) >= 2 and tokens[1] in {"serve", "funnel"}:
+            ts_idx: int | None = None
+            if tokens and Path(tokens[0]).name == "tailscale":
+                ts_idx = 0
+            elif (
+                len(tokens) >= 3 and tokens[0] == "timeout" and Path(tokens[2]).name == "tailscale"
+            ):
+                ts_idx = 2
+            ts_tokens = tokens[ts_idx:] if ts_idx is not None else []
+            is_tailscale = bool(ts_tokens)
+            if is_tailscale and len(ts_tokens) >= 2 and ts_tokens[1] in {"serve", "funnel"}:
                 seen_serve_section = True
-            if is_tailscale and len(tokens) >= 2 and tokens[1] == "funnel":
+            if is_tailscale and len(ts_tokens) >= 2 and ts_tokens[1] == "funnel":
                 errors.append(
                     f"{tf.name} [{task_name}]: `tailscale funnel` verboten "
                     "(`tailscale serve --bg` setzt Tailnet-only und loescht Funnel direkt)"
                 )
             if (
                 is_tailscale
-                and len(tokens) >= 3
-                and tokens[1] == "serve"
-                and "--bg" in tokens
-                and any(tok.startswith("--https=") for tok in tokens)
+                and len(ts_tokens) >= 3
+                and ts_tokens[1] == "serve"
+                and "--bg" in ts_tokens
+                and any(tok.startswith("--https=") for tok in ts_tokens)
             ):
                 found_serve_cmd = True
+                if ts_idx != 2 or tokens[0] != "timeout":
+                    errors.append(
+                        f"{tf.name} [{task_name}]: `tailscale serve --bg` braucht `timeout`-Guard"
+                    )
     if not found_serve_cmd:
         errors.append(
             "tasks: `tailscale serve --bg --https=...` fuer Tailnet-only HTTPS fehlt (Issue #4)"
@@ -1153,6 +1193,8 @@ def test_config_hardening_positive_and_negative() -> None:
         "terminal:\n  enabled: false\n"
         "coordinator:\n  enabled: false\n"
         "queues:\n  enabled: true\n  config:\n    - name: inkasso\n      max_concurrency: 1\n"
+        "paths:\n  dags_dir: /etc/dagu/dags\n  data_dir: /var/lib/dagu/data\n"
+        "  suspend_flags_dir: /var/lib/dagu/data/suspend\n  wiki_dir: /var/lib/dagu/wiki\n"
     )
     assert (
         check_dagu_config_hardening(
@@ -1176,6 +1218,8 @@ def test_config_hardening_positive_and_negative() -> None:
         good_cfg.replace("check_updates: false", "check_updates: true"),
         good_cfg.replace("allow_web_upgrade: false", "allow_web_upgrade: true"),
         good_cfg.replace("max_concurrency: 1", "max_concurrency: 2"),
+        good_cfg.replace("  wiki_dir: /var/lib/dagu/wiki\n", ""),
+        good_cfg.replace("/var/lib/dagu/wiki", "/etc/dagu/dags/wiki"),
     ]
     for bad in bad_cfgs:
         assert check_dagu_config_hardening(bad), f"Unsichere Config nicht erkannt:\n{bad}"
@@ -1671,17 +1715,27 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
         f"auth.password braucht Modus 0400, gefunden {oct(auth_pw_file.stat().st_mode & 0o777)}"
     )
 
-    # 1b. Fehlendes DAGU_BASIC_AUTH_PASSWORD muss fail-fast abbrechen
+    # 1b. Fehlendes, leeres (Spaces) oder Beispiel-Passwort muss fail-fast abbrechen
     env_no_pw = {k: v for k, v in env.items() if k != "DAGU_BASIC_AUTH_PASSWORD"}
-    no_pw_res = subprocess.run(
-        [_ansible_playbook_bin(), str(playbook), "--check", "-e", json.dumps(base_extra)],
-        cwd=REPO_ROOT,
-        env=env_no_pw,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert no_pw_res.returncode != 0, "Fehlendes DAGU_BASIC_AUTH_PASSWORD haette scheitern muessen"
+    for bad_pw_label, bad_env in (
+        ("missing", env_no_pw),
+        ("blank_spaces", {**env_no_pw, "DAGU_BASIC_AUTH_PASSWORD": " " * 16}),
+        (
+            "example_value",
+            {**env_no_pw, "DAGU_BASIC_AUTH_PASSWORD": "change_me_dagu_basic_auth_password"},
+        ),
+    ):
+        bad_pw_res = subprocess.run(
+            [_ansible_playbook_bin(), str(playbook), "--check", "-e", json.dumps(base_extra)],
+            cwd=REPO_ROOT,
+            env=bad_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_pw_res.returncode != 0, (
+            f"Unsicheres DAGU_BASIC_AUTH_PASSWORD ({bad_pw_label}) haette scheitern muessen"
+        )
 
     # 2. Check-Mode bei exakt passendem Binary-Digest -> changed=0
     clean_check = subprocess.run(
@@ -1727,6 +1781,21 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert prune_apply.returncode == 0, prune_apply.stdout + prune_apply.stderr
     assert not stale_dag.exists(), "Verwaister # MANAGED BY ANSIBLE DAG wurde nicht entfernt"
     assert manual_file.exists(), "Unbeteiligte nicht-verwaltete Datei darf nicht geloescht werden"
+
+    # 4b. Fehlendes Controller-DAG-Quellverzeichnis darf bestehende DAGs NICHT loeschen
+    missing_src_extra = {**base_extra, "dagu_dags_src": str(root_dir / "nonexistent_dags_src")}
+    missing_src_res = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(missing_src_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_src_res.returncode != 0, "Fehlendes dagu_dags_src haette abbrechen muessen"
+    assert (dags_dir / "inkasso-daily.yaml").is_file(), (
+        "Bestehende verwaltete DAGs duerfen bei fehlendem dagu_dags_src nicht geloescht werden"
+    )
 
     # 5. Binary-Permission-Drift bei identischem Digest (0644 statt 0755)
     fake_bin.chmod(0o644)
@@ -1808,22 +1877,32 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
         )
         assert "Tailscale ist im Check-Mode noch nicht aktiv/verbunden" in bootstrap_check.stdout
 
-    # 8. Funnel-Drift-Recovery: `serve --bg` loescht Funnel-Flag direkt (ohne `tailscale funnel`)
+    # 8. Funnel-Drift-Recovery + Postcondition + Fremd-Funnel + fehlende CertDomains
     ts_log = tmp_path / "tailscale_calls.log"
+    ts_applied_flag = tmp_path / "tailscale_serve_applied"
     ts_stub = tmp_path / "tailscale"
     ts_stub.write_text(
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
-        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."}}\'\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
-        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        f'  if [[ -f "{ts_applied_flag}" ]]; then\n'
+        '    echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"de-platform.ts.net:8443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:8443":true}}\'\n'
+        "  else\n"
+        '    echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
         '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"AllowFunnel":'
         '{"de-platform.ts.net:443":true}}\'\n'
+        "  fi\n"
         "  exit 0\n"
         "fi\n"
         f'printf "%s\\n" "$*" >> "{ts_log}"\n'
+        f'touch "{ts_applied_flag}"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -1847,12 +1926,94 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
         "serve --bg --https=443 http://127.0.0.1:8080",
     ], f"Unerwartete Tailscale-Aufrufe bei Funnel-Drift-Recovery: {ts_calls!r}"
 
+    # 8b. Fehlendes CertDomain (HTTPS im Tailnet deaktiviert) muss fail-fast abbrechen
+    ts_no_https = tmp_path / "tailscale_no_https"
+    ts_no_https.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":[]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    ts_no_https.chmod(0o755)
+    no_https_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_no_https),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert no_https_res.returncode != 0, (
+        "Fehlende Tailnet-HTTPS-CertDomains haetten scheitern muessen"
+    )
+
+    # 8c. Fremder Funnel-Port (8443 -> Dagu-Backend) muss auch bei gueltigem :443 abbrechen
+    ts_foreign_funnel = tmp_path / "tailscale_foreign_funnel"
+    ts_foreign_funnel.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"de-platform.ts.net:8443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:8443":true}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_foreign_funnel.chmod(0o755)
+    foreign_funnel_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_foreign_funnel),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert foreign_funnel_res.returncode != 0, (
+        "Fremder Funnel-Endpunkt auf Dagu-Backend (:8443) haette abbrechen muessen"
+    )
+
     # 9. IPv6-Loopback (`::1`) kanonisch als `http://[::1]:8080` -> Check-Mode konvergiert changed=0
     ts_ipv6_stub = tmp_path / "tailscale_ipv6"
     ts_ipv6_stub.write_text(
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
-        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."}}\'\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
