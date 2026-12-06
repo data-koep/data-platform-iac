@@ -326,39 +326,7 @@
     mode: "0440"
     validate: "{{ dagu_visudo_cmd | default(omit, true) }}"
 
-# ----- 6. Gehaertete systemd-Unit & Service-Lifecycle -----
-- name: Systemd-Unit fuer Dagu deployen
-  ansible.builtin.template:
-    src: dagu.service.j2
-    dest: "{{ dagu_systemd_unit_path }}"
-    owner: "{{ dagu_root_owner }}"
-    group: "{{ dagu_root_group }}"
-    mode: "0644"
-  notify:
-    - Reload systemd
-    - Restart dagu
-
-- name: Pruefen ob systemd-Unit fuer Dagu bereits existiert
-  ansible.builtin.stat:
-    path: "{{ dagu_systemd_unit_path }}"
-  register: dagu_unit_stat
-  check_mode: false
-  when: dagu_manage_service | bool
-
-- name: Dienst dagu aktivieren und starten
-  ansible.builtin.systemd_service:
-    name: dagu
-    state: started
-    enabled: true
-    daemon_reload: true
-  when:
-    - dagu_manage_service | bool
-    - not ansible_check_mode or (dagu_unit_stat.stat.exists | default(false))
-
-- name: Ausstehende Dagu-Handler vor Tailscale-Serve ausfuehren
-  ansible.builtin.meta: flush_handlers
-
-# ----- 7. Tailnet-only HTTPS-Proxy via Tailscale Serve (kein Funnel) -----
+# ----- 6. Tailnet-only HTTPS-Proxy via Tailscale Serve (VOR Service-Start) -----
 - name: Pruefen ob Tailscale-Binary fuer HTTPS-Serve vorhanden ist
   ansible.builtin.stat:
     path: "{{ dagu_tailscale_bin_path }}"
@@ -515,8 +483,13 @@
         .get(dagu_tailscale_serve_hostport, false) | bool
       }}
     dagu_tailscale_foreign_funnel_endpoints: >-
-      {%- set target = dagu_tailscale_serve_target | string | trim | regex_replace('/+$', '') -%}
-      {%- set backend = dagu_tailscale_backend_addr | string | trim -%}
+      {%- set p = dagu_bind_port | string -%}
+      {%- set backends = [
+        dagu_tailscale_backend_addr | string | trim | lower,
+        '127.0.0.1:' ~ p,
+        '[::1]:' ~ p,
+        'localhost:' ~ p
+      ] | unique | list -%}
       {%- set hits = [] -%}
       {%- set allow_funnel = dagu_tailscale_serve_json.get('AllowFunnel', {}) or {} -%}
       {%- set web_map = dagu_tailscale_serve_json.get('Web', {}) or {} -%}
@@ -524,15 +497,16 @@
       {%- for hp, enabled in allow_funnel.items() -%}
         {%- if enabled -%}
           {%- set hp_port = hp.rsplit(':', 1)[-1] -%}
-          {%- set tcp_fwd = ((tcp_map.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim) -%}
-          {%- if tcp_fwd == backend -%}
+          {%- set tcp_fwd = ((tcp_map.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim | lower) -%}
+          {%- if tcp_fwd in backends -%}
             {%- set _ = hits.append('tcp:' ~ hp) -%}
           {%- endif -%}
           {%- if hp != dagu_tailscale_serve_hostport -%}
             {%- set handlers = (web_map.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
             {%- for _mount, cfg in handlers.items() -%}
-              {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-              {%- if proxy == target -%}
+              {%- set proxy_hp = (cfg.get('Proxy', '') | string | trim | lower
+                | regex_replace('^https?://', '') | regex_replace('/.*$', '')) -%}
+              {%- if proxy_hp in backends -%}
                 {%- set _ = hits.append(hp) -%}
               {%- endif -%}
             {%- endfor -%}
@@ -547,14 +521,15 @@
         {%- for hp, enabled in fg_allow.items() -%}
           {%- if enabled -%}
             {%- set hp_port = hp.rsplit(':', 1)[-1] -%}
-            {%- set tcp_fwd = ((fg_tcp.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim) -%}
-            {%- if tcp_fwd == backend -%}
+            {%- set tcp_fwd = ((fg_tcp.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim | lower) -%}
+            {%- if tcp_fwd in backends -%}
               {%- set _ = hits.append('foreground:tcp:' ~ hp) -%}
             {%- endif -%}
             {%- set handlers = (fg_web.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
             {%- for _mount, cfg in handlers.items() -%}
-              {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-              {%- if proxy == target -%}
+              {%- set proxy_hp = (cfg.get('Proxy', '') | string | trim | lower
+                | regex_replace('^https?://', '') | regex_replace('/.*$', '')) -%}
+              {%- if proxy_hp in backends -%}
                 {%- set _ = hits.append('foreground:' ~ hp) -%}
               {%- endif -%}
             {%- endfor -%}
@@ -570,8 +545,6 @@
       {%- set bg_web = dagu_tailscale_serve_json.get('Web', {}) or {} -%}
       {%- set bg_ep = bg_web.get(dagu_tailscale_serve_hostport, {}) or {} -%}
       {%- set bg_handlers = bg_ep.get('Handlers', {}) or {} -%}
-      {%- set bg_allow = dagu_tailscale_serve_json.get('AllowFunnel', {}) or {} -%}
-      {%- set bg_funnel = (bg_allow.get(dagu_tailscale_serve_hostport, false) | bool) -%}
       {%- set bg_tcp = (dagu_tailscale_serve_json.get('TCP', {}) or {}).get(dagu_tailscale_serve_https_port | string, {}) or {} -%}
       {%- if (bg_tcp.get('TCPForward', '') | string | trim | length) > 0 -%}
         {%- set _ = conflicts.append(
@@ -580,13 +553,13 @@
       {%- endif -%}
       {%- for mount, cfg in bg_handlers.items() -%}
         {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-        {%- if mount == '/' and (proxy not in allowed_targets) -%}
+        {%- if mount != '/' -%}
+          {%- set _ = conflicts.append(
+            dagu_tailscale_serve_hostport ~ ' ' ~ mount ~ ' (ueberlappender Mount)'
+          ) -%}
+        {%- elif proxy not in allowed_targets -%}
           {%- set _ = conflicts.append(
             dagu_tailscale_serve_hostport ~ ' / -> ' ~ (proxy or 'non-proxy')
-          ) -%}
-        {%- elif bg_funnel and mount != '/' and (proxy not in allowed_targets) -%}
-          {%- set _ = conflicts.append(
-            dagu_tailscale_serve_hostport ~ ' ' ~ mount ~ ' (Funnel aktiv)'
           ) -%}
         {%- endif -%}
       {%- endfor -%}
@@ -595,15 +568,14 @@
         {%- set fg_web = (fg_cfg or {}).get('Web', {}) or {} -%}
         {%- set fg_ep = fg_web.get(dagu_tailscale_serve_hostport, {}) or {} -%}
         {%- set fg_handlers = fg_ep.get('Handlers', {}) or {} -%}
-        {%- if '/' in fg_handlers -%}
-          {%- set fg_root = fg_handlers['/'] or {} -%}
-          {%- set proxy = (fg_root.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-          {%- if proxy not in allowed_targets -%}
+        {%- for mount, cfg in fg_handlers.items() -%}
+          {%- set proxy = ((cfg or {}).get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
+          {%- if mount != '/' or (proxy not in allowed_targets) -%}
             {%- set _ = conflicts.append(
-              'foreground:' ~ dagu_tailscale_serve_hostport ~ ' / -> ' ~ (proxy or 'non-proxy')
+              'foreground:' ~ dagu_tailscale_serve_hostport ~ ' ' ~ mount ~ ' -> ' ~ (proxy or 'non-proxy')
             ) -%}
           {%- endif -%}
-        {%- endif -%}
+        {%- endfor -%}
       {%- endfor -%}
       {{ conflicts | unique | sort }}
     dagu_tailscale_serve_configured: >-
@@ -631,7 +603,7 @@
     that:
       - (dagu_tailscale_foreign_funnel_endpoints | default([]) | length) == 0
     fail_msg: >-
-      Oeffentliche Tailscale-Funnel-Routen auf Dagu-Backend ({{ dagu_tailscale_serve_target }})
+      Oeffentliche Tailscale-Funnel-Routen auf Dagu-Backend ({{ dagu_tailscale_backend_addr }})
       erkannt: {{ dagu_tailscale_foreign_funnel_endpoints }}.
       Bitte diese Funnel-Endpunkte manuell entfernen, ohne andere Dienste zu stoeren (Issue #4).
     quiet: true
@@ -639,14 +611,14 @@
     - dagu_tailscale_serve_enabled | bool
     - dagu_tailscale_https_ready | default(false) | bool
 
-- name: Belegte Tailscale-HTTPS-Routen anderer Dienste nicht ueberschreiben
+- name: Belegte oder ueberlappende Tailscale-HTTPS-Routen anderer Dienste ablehnen
   ansible.builtin.assert:
     that:
       - (dagu_tailscale_conflicting_routes | default([]) | length) == 0
     fail_msg: >-
       Tailscale-HTTPS-Endpunkt {{ dagu_tailscale_serve_hostport }} wird bereits von einem
-      anderen Dienst belegt: {{ dagu_tailscale_conflicting_routes }}.
-      Abbruch, um fremde Routen/Funnel-Mounts nicht stillschweigend zu ueberschreiben.
+      anderen Dienst oder ueberlappenden Mount belegt: {{ dagu_tailscale_conflicting_routes }}.
+      Abbruch, um fremde Routen nicht zu ueberschreiben oder Dagu-Pfade zu verschatten.
     quiet: true
   when:
     - dagu_tailscale_serve_enabled | bool
@@ -749,3 +721,68 @@
     - dagu_tailscale_https_ready | default(false) | bool
     - (dagu_tailscale_serve_configured | default(false) | bool)
       or (dagu_tailscale_serve_apply is changed)
+
+# ----- 7. Gehaertete systemd-Unit, Service-Lifecycle & Readiness-Probe -----
+- name: Systemd-Unit fuer Dagu deployen
+  ansible.builtin.template:
+    src: dagu.service.j2
+    dest: "{{ dagu_systemd_unit_path }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart dagu
+
+- name: Pruefen ob systemd-Unit fuer Dagu bereits existiert
+  ansible.builtin.stat:
+    path: "{{ dagu_systemd_unit_path }}"
+  register: dagu_unit_stat
+  check_mode: false
+  when: dagu_manage_service | bool
+
+- name: Dienst dagu aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: dagu
+    state: started
+    enabled: true
+    daemon_reload: true
+  when:
+    - dagu_manage_service | bool
+    - not ansible_check_mode or (dagu_unit_stat.stat.exists | default(false))
+
+- name: Ausstehende Dagu-Handler vor Readiness-Probe ausfuehren
+  ansible.builtin.meta: flush_handlers
+
+- name: Dagu authentifizierte API-Bereitschaft pruefen (Basic Auth 200)
+  ansible.builtin.uri:
+    url: "{{ dagu_tailscale_serve_target }}/api/v1/dags"
+    method: GET
+    url_username: "{{ dagu_auth_username }}"
+    url_password: "{{ dagu_auth_password }}"
+    force_basic_auth: true
+    return_content: true
+    status_code: 200
+    timeout: 5
+  register: dagu_api_ready
+  retries: 15
+  delay: 1
+  until: >-
+    (dagu_api_ready.status | default(0)) == 200
+    and ('"dags"' in (dagu_api_ready.content | default('')))
+  no_log: true
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - dagu_manage_service | bool
+
+- name: Unauthentifizierten Dagu-API-Zugriff pruefen (erwartet 401)
+  ansible.builtin.uri:
+    url: "{{ dagu_tailscale_serve_target }}/api/v1/dags"
+    method: GET
+    status_code: 401
+    timeout: 5
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - dagu_manage_service | bool

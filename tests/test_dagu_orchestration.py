@@ -718,15 +718,40 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
         errors.append(f"defaults: `dagu_tailscale_serve_https_port` ungueltig ({https_port!r})")
 
     found_serve_cmd = False
-    found_flush_before_serve = False
-    seen_serve_section = False
+    serve_before_service_start = False
+    seen_service_start = False
+    found_flush_before_probe = False
+    found_auth_ready_probe = False
+    found_unauth_401_probe = False
     for tf, task in _load_role_tasks(role_dir):
         task_name = str(task.get("name", "<unnamed>"))
+        for svc_mod in ("ansible.builtin.systemd_service", "ansible.builtin.systemd"):
+            svc_args = task.get(svc_mod)
+            if (
+                isinstance(svc_args, dict)
+                and svc_args.get("name") == "dagu"
+                and svc_args.get("state") == "started"
+            ):
+                seen_service_start = True
         if (
             task.get("ansible.builtin.meta") == "flush_handlers"
             or task.get("meta") == "flush_handlers"
-        ) and not seen_serve_section:
-            found_flush_before_serve = True
+        ) and seen_service_start:
+            found_flush_before_probe = True
+        for uri_mod in ("ansible.builtin.uri", "uri"):
+            uri_args = task.get(uri_mod)
+            if not isinstance(uri_args, dict):
+                continue
+            url = str(uri_args.get("url", ""))
+            if (
+                "/api/v1/dags" in url
+                and uri_args.get("status_code") == 200
+                and uri_args.get("force_basic_auth") is True
+                and found_flush_before_probe
+            ):
+                found_auth_ready_probe = True
+            if "/api/v1/dags" in url and uri_args.get("status_code") == 401:
+                found_unauth_401_probe = True
         for mod in ("ansible.builtin.command", "command", "ansible.builtin.shell", "shell"):
             args = task.get(mod)
             if not isinstance(args, dict):
@@ -744,8 +769,6 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
                 ts_idx = 2
             ts_tokens = tokens[ts_idx:] if ts_idx is not None else []
             is_tailscale = bool(ts_tokens)
-            if is_tailscale and len(ts_tokens) >= 2 and ts_tokens[1] in {"serve", "funnel"}:
-                seen_serve_section = True
             if is_tailscale and len(ts_tokens) >= 2 and ts_tokens[1] == "funnel":
                 errors.append(
                     f"{tf.name} [{task_name}]: `tailscale funnel` verboten "
@@ -759,6 +782,8 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
                 and any(tok.startswith("--https=") for tok in ts_tokens)
             ):
                 found_serve_cmd = True
+                if not seen_service_start:
+                    serve_before_service_start = True
                 if ts_idx != 2 or tokens[0] != "timeout":
                     errors.append(
                         f"{tf.name} [{task_name}]: `tailscale serve --bg` braucht `timeout`-Guard"
@@ -767,10 +792,17 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
         errors.append(
             "tasks: `tailscale serve --bg --https=...` fuer Tailnet-only HTTPS fehlt (Issue #4)"
         )
-    if not found_flush_before_serve:
+    if not serve_before_service_start:
         errors.append(
-            "tasks: `ansible.builtin.meta: flush_handlers` vor Tailscale-Serve erforderlich"
+            "tasks: Tailscale-Serve/Funnel-Bereinigung muss VOR dem Start von `dagu.service` laufen"
         )
+    if not found_auth_ready_probe:
+        errors.append(
+            "tasks: Authentifizierte Dagu-Readiness-Probe (`uri` 200 auf `/api/v1/dags` nach "
+            "`flush_handlers`) fehlt"
+        )
+    if not found_unauth_401_probe:
+        errors.append("tasks: Unauthentifizierte Dagu-API-Probe (`uri` 401) fehlt")
     return errors
 
 
@@ -2389,4 +2421,137 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     ]
     assert "http://127.0.0.1:8081" in (config_dir / "tailscale-serve.target").read_text(
         encoding="utf-8"
+    )
+
+    # 13. Funnel mit Pfad im Proxy-URL (`http://127.0.0.1:8080/subpath`) muss abbrechen
+    ts_path_funnel = tmp_path / "tailscale_path_funnel"
+    ts_path_funnel.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"de-platform.ts.net:8443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080/subpath"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:8443":true}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_path_funnel.chmod(0o755)
+    path_funnel_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_path_funnel),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert path_funnel_res.returncode != 0, (
+        "Funnel mit Pfad-Suffix auf Dagu-Backend haette abbrechen muessen"
+    )
+
+    # 14. Verschattender Mount `/api` auf :443 muss abbrechen ohne `tailscale serve` aufzurufen
+    shadow_log = tmp_path / "shadow_calls.log"
+    ts_shadow = tmp_path / "tailscale_shadow"
+    ts_shadow.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/api":{"Proxy":"http://127.0.0.1:9999"}}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{shadow_log}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_shadow.chmod(0o755)
+    shadow_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_shadow),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert shadow_res.returncode != 0, "Ueberlappender Mount `/api` haette abbrechen muessen"
+    assert not shadow_log.exists(), "Bei ueberlappendem Mount darf Serve nicht aufgerufen werden"
+
+    # 15. Fehlgeschlagene Funnel-Bereinigung darf dagu.service bei Fresh-Install nicht starten
+    ts_fail_repair = tmp_path / "tailscale_fail_repair"
+    ts_fail_repair.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:443":true}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    ts_fail_repair.chmod(0o755)
+    unstarted_unit = root_dir / "unstarted_systemd" / "dagu.service"
+    unstarted_unit.parent.mkdir(exist_ok=True)
+    fail_repair_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_systemd_unit_path": str(unstarted_unit),
+                    "dagu_manage_service": True,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_fail_repair),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_repair_res.returncode != 0
+    assert not unstarted_unit.exists(), (
+        "Bei fehlgeschlagener Funnel-Bereinigung darf dagu.service nicht angelegt/gestartet werden"
     )
