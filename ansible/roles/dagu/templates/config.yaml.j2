@@ -1,5 +1,5 @@
 # MANAGED BY ANSIBLE - manuelle Aenderungen werden ueberschrieben
-host: "{{ dagu_bind_host }}"
+host: "{{ dagu_bind_host | string | trim }}"
 port: {{ dagu_bind_port | int }}
 tz: "{{ dagu_timezone }}"
 

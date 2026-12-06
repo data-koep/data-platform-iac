@@ -1822,25 +1822,26 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert perm_apply.returncode == 0, perm_apply.stdout + perm_apply.stderr
     assert (fake_bin.stat().st_mode & 0o777) == 0o755
 
-    # 6. Loopback-only Bind-Assertion weist konkrete Nicht-Loopback-IP (z. B. Tailscale-IP) ab
-    bad_bind_extra = {**base_extra, "dagu_bind_host": "100.64.0.10"}
-    bad_bind_res = subprocess.run(
-        [
-            _ansible_playbook_bin(),
-            str(playbook),
-            "--check",
-            "-e",
-            json.dumps(bad_bind_extra),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_bind_res.returncode != 0, (
-        "Tailscale-IP als HTTP-Backend-Bind haette scheitern muessen"
-    )
+    # 6. Loopback-only Bind-Assertion weist Nicht-Loopback-IP & Whitespace-Padding ab
+    for bad_host in ("100.64.0.10", " 127.0.0.1 "):
+        bad_bind_extra = {**base_extra, "dagu_bind_host": bad_host}
+        bad_bind_res = subprocess.run(
+            [
+                _ansible_playbook_bin(),
+                str(playbook),
+                "--check",
+                "-e",
+                json.dumps(bad_bind_extra),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_bind_res.returncode != 0, (
+            f"Unsicherer/ungueltiger Bind-Host {bad_host!r} haette scheitern muessen"
+        )
 
     # 7. Bootstrap-Check-Mode vor Tailscale-Installation ODER bei gestopptem tailscaled (rc=1, leer)
     fresh_systemd = root_dir / "fresh_systemd"
@@ -2005,6 +2006,96 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     )
     assert foreign_funnel_res.returncode != 0, (
         "Fremder Funnel-Endpunkt auf Dagu-Backend (:8443) haette abbrechen muessen"
+    )
+
+    # 8d. Foreground-Funnel mit Trailing-Slash (`http://127.0.0.1:8080/`) muss ebenfalls abbrechen
+    ts_fg_funnel = tmp_path / "tailscale_fg_funnel"
+    ts_fg_funnel.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"Foreground":{"sess1":'
+        '{"Web":{"de-platform.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080/"}}}},'
+        '"AllowFunnel":{"de-platform.ts.net:10000":true}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_fg_funnel.chmod(0o755)
+    fg_funnel_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_fg_funnel),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fg_funnel_res.returncode != 0, (
+        "Foreground-Funnel auf Dagu-Backend mit Trailing-Slash haette abbrechen muessen"
+    )
+
+    # 8e. Belegte Route eines fremden Dienstes auf :443 `/` darf NICHT ueberschrieben werden
+    conflict_log = tmp_path / "tailscale_conflict_calls.log"
+    ts_conflict = tmp_path / "tailscale_conflict"
+    ts_conflict.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{conflict_log}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_conflict.chmod(0o755)
+    conflict_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_conflict),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict_res.returncode != 0, (
+        "Belegte fremde Tailscale-Route auf :443 `/` haette abbrechen muessen"
+    )
+    assert not conflict_log.exists(), (
+        "Fremde Tailscale-Route darf niemals mit `tailscale serve` ueberschrieben werden"
     )
 
     # 9. IPv6-Loopback (`::1`) kanonisch als `http://[::1]:8080` -> Check-Mode konvergiert changed=0
