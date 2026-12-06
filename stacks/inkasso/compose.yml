@@ -51,6 +51,30 @@ services:
     networks:
       - de-platform
 
+  inkasso-sim:
+    image: homelab-inkasso-sim:0.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles:
+      - sim
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    mem_limit: 1g
+    env_file:
+      - path: .env.sim
+        required: false
+    environment:
+      TZ: Europe/Berlin
+    networks:
+      - de-platform
+
 networks:
   de-platform:
     external: true

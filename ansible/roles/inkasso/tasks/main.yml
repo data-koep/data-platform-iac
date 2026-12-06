@@ -22,6 +22,7 @@
   loop:
     - "{{ inkasso_stack_dir }}"
     - "{{ inkasso_stack_dir }}/sql"
+    - "{{ inkasso_stack_dir }}/simulator"
 
 - name: Systemgruppe fuer Non-Root postgres anlegen
   ansible.builtin.group:
@@ -57,7 +58,9 @@
     owner: "{{ target_user }}"
     group: "{{ target_user }}"
     mode: "0644"
-  notify: Restart inkasso-pg
+  notify:
+    - Restart inkasso-pg
+    - Build inkasso-sim image
 
 - name: Inkasso SQL-Skripte deployen
   ansible.builtin.copy:
@@ -67,6 +70,27 @@
     group: "{{ target_user }}"
     mode: "0644"
   loop: "{{ inkasso_sql_files }}"
+  notify: Build inkasso-sim image
+
+- name: Inkasso Dockerfile und DQ-Check deployen
+  ansible.builtin.copy:
+    src: "{{ inkasso_stack_src }}/{{ item }}"
+    dest: "{{ inkasso_stack_dir }}/{{ item }}"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0644"
+  loop: "{{ inkasso_sim_files }}"
+  notify: Build inkasso-sim image
+
+- name: Inkasso Simulator-Paket deployen
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ inkasso_stack_dir }}/simulator/{{ item | basename }}"
+    owner: "{{ target_user }}"
+    group: "{{ target_user }}"
+    mode: "0644"
+  loop: "{{ query('ansible.builtin.fileglob', inkasso_stack_src + '/simulator/*.py') | sort }}"
+  notify: Build inkasso-sim image
 
 - name: Getrennte Secret-Env-Datei fuer inkasso-pg rendern
   ansible.builtin.template:
@@ -187,3 +211,30 @@
   no_log: true
   changed_when: false
   when: not ansible_check_mode
+
+- name: Vorhandensein des inkasso-sim Images pruefen
+  ansible.builtin.command:
+    argv:
+      - docker
+      - image
+      - inspect
+      - "{{ inkasso_sim_image }}"
+  register: inkasso_sim_image_present
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Container-Image inkasso-sim bauen falls nicht vorhanden
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --profile
+      - sim
+      - build
+      - inkasso-sim
+    chdir: "{{ inkasso_stack_dir }}"
+  when:
+    - not ansible_check_mode
+    - (inkasso_sim_image_present.rc | default(1)) != 0
+  changed_when: true
