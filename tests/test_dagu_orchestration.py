@@ -1,0 +1,1308 @@
+"""Deterministische Policy-as-Code-, Negativ- und Check-Mode-Tests fuer Dagu (Issue #4).
+
+Prueft alle Sicherheits- und Architektur-Invarianten aus ADR 0001 fuer die Dagu-Orchestrierung:
+1. Argumentfreie Sudoers-Allowlist (keine Wildcards, kein docker, kein ALL, visudo -cf).
+2. Service-User `dagu` (UID/GID 975, nicht in Gruppe `docker`, numerische Ownership).
+3. Gehaertete `systemd`-Unit (`ProtectSystem=strict`, `NoNewPrivileges=false` ohne SUID-Blocker).
+4. Bind-Adresse (`127.0.0.1`, kein `0.0.0.0`/`::`) und `config.yaml`-Haertung.
+5. SHA256-Pinning des Dagu-v2.28.1-Release-Archivs in `get_url`.
+6. Dagu-DAG-YAML-Policy (`dagu/inkasso-daily.yaml`: Fail-Fast, `depends`, gueltiger Cron).
+7. Wrapper-Skript-Policy (`inkasso-run-tick`, `inkasso-run-dq`) inkl. `bash -n` und `shellcheck`.
+8. Lokaler Ansible-`--check --diff`-Smoke-Test (Fresh-Install und Upgrade-Pfad).
+"""
+
+from __future__ import annotations
+
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import jinja2
+import yaml
+
+import secret_patterns as sp
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DAGU_ROLE_DIR = REPO_ROOT / "ansible" / "roles" / "dagu"
+DAGS_DIR = REPO_ROOT / "dagu"
+
+EXPECTED_DAGU_VERSION = "2.28.1"
+EXPECTED_DAGU_SHA256 = "f7139a4144a5f5c1691f1490096480fca8abc0cf8b45827ac04ab8935a7365de"
+
+ALLOWED_SUDOERS_COMMANDS = frozenset(
+    {
+        '/usr/local/sbin/inkasso-run-tick ""',
+        '/usr/local/sbin/inkasso-run-dq ""',
+    }
+)
+ALLOWED_DAG_STEP_COMMANDS = frozenset(
+    {
+        "sudo -n /usr/local/sbin/inkasso-run-tick",
+        "sudo -n /usr/local/sbin/inkasso-run-dq",
+    }
+)
+_SUDOERS_RULE_RE = re.compile(
+    r"^(?P<user>\S+)\s+(?P<host>[^=\s]+)=\((?P<runas>[^)]+)\)\s+NOPASSWD:\s*(?P<cmds>.+)$"
+)
+_FORBIDDEN_SUID_BLOCKERS = frozenset(
+    {
+        "RestrictSUIDSGID",
+        "MemoryDenyWriteExecute",
+        "PrivateDevices",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "ProtectControlGroups",
+        "LockPersonality",
+    }
+)
+_FORBIDDEN_RW_ROOTS = frozenset(
+    {"/", "/etc", "/opt", "/usr", "/bin", "/sbin", "/var", "/run", "/home", "/root"}
+)
+_FORBIDDEN_BIND_HOSTS = frozenset(
+    {"0.0.0.0", "::", "[::]", "*", ""}  # noqa: S104 -- Blocklist-Check gegen Wildcard-Binds
+)
+_SHELL_METACHAR_RE = re.compile(r"[;&|`$><\n\r]")
+_DOCKER_WORD_RE = re.compile(r"\bdocker\b", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PINNED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_JINJA_EXPR_RE = re.compile(r"\{\{.*?\}\}")
+_SIMPLE_VAR_RE = re.compile(r"^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
+
+_FILE_OWNER_MODULES = frozenset(
+    {
+        "ansible.builtin.file",
+        "ansible.builtin.copy",
+        "ansible.builtin.template",
+        "file",
+        "copy",
+        "template",
+    }
+)
+_USER_MODULES = frozenset({"ansible.builtin.user", "user"})
+_GROUP_MODULES = frozenset({"ansible.builtin.group", "group"})
+_GET_URL_MODULES = frozenset({"ansible.builtin.get_url", "get_url"})
+
+
+# ---------------- Gemeinsame Hilfsfunktionen ---------------- #
+
+
+def _visudo_bin() -> str:
+    found = shutil.which("visudo")
+    if found:
+        return found
+    fallback = Path("/usr/sbin/visudo")
+    assert fallback.is_file(), "visudo nicht gefunden (/usr/sbin/visudo oder PATH)"
+    return str(fallback)
+
+
+def _ansible_playbook_bin() -> str:
+    candidates = [
+        Path(sys.executable).parent / "ansible-playbook",
+        REPO_ROOT / ".venv" / "bin" / "ansible-playbook",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("ansible-playbook")
+    assert found is not None, "ansible-playbook nicht im PATH / .venv gefunden"
+    return found
+
+
+def _verified_local_user_and_group() -> tuple[str, str]:
+    uid = os.getuid()
+    gid = os.getgid()
+    pw_name = pwd.getpwuid(uid).pw_name
+    try:
+        grp_name = grp.getgrgid(gid).gr_name
+    except KeyError:
+        grp_name = str(gid)
+    return pw_name, grp_name
+
+
+def _iter_ansible_tasks(raw: Any) -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return tasks
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        tasks.append(item)
+        for nested_key in ("block", "rescue", "always"):
+            if isinstance(item.get(nested_key), list):
+                tasks.extend(_iter_ansible_tasks(item[nested_key]))
+    return tasks
+
+
+def _load_role_defaults(role_dir: Path) -> dict[str, Any]:
+    defaults_path = role_dir / "defaults" / "main.yml"
+    if not defaults_path.is_file():
+        return {}
+    loaded = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _load_role_tasks(role_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    tasks_dir = role_dir / "tasks"
+    if not tasks_dir.is_dir():
+        return []
+    result: list[tuple[Path, dict[str, Any]]] = []
+    for tf in sorted([*tasks_dir.glob("*.yml"), *tasks_dir.glob("*.yaml")]):
+        loaded = yaml.safe_load(tf.read_text(encoding="utf-8"))
+        for task in _iter_ansible_tasks(loaded):
+            result.append((tf, task))
+    return result
+
+
+def _jinja_env() -> jinja2.Environment:
+    env = jinja2.Environment(
+        undefined=jinja2.StrictUndefined,
+        autoescape=False,  # noqa: S701 -- Rendern von System-/Shell-/YAML-Konfigs, kein HTML
+        keep_trailing_newline=True,
+    )
+    env.filters["bool"] = lambda v: (
+        str(v).strip().lower() in {"1", "true", "yes", "on"} if isinstance(v, str) else bool(v)
+    )
+    return env
+
+
+def _resolve_role_context(
+    role_dir: Path,
+    extra_vars: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ctx: dict[str, Any] = {"playbook_dir": str(REPO_ROOT / "ansible")}
+    group_vars = REPO_ROOT / "ansible" / "inventory" / "group_vars" / "all.yml"
+    if group_vars.is_file():
+        gv_data = yaml.safe_load(group_vars.read_text(encoding="utf-8"))
+        if isinstance(gv_data, dict):
+            ctx.update(gv_data)
+    ctx.update(_load_role_defaults(role_dir))
+    if extra_vars:
+        ctx.update(extra_vars)
+
+    env = _jinja_env()
+    for _ in range(6):
+        changed = False
+        for key, val in list(ctx.items()):
+            if isinstance(val, str) and _JINJA_EXPR_RE.search(val):
+                try:
+                    rendered = env.from_string(val).render(ctx)
+                except jinja2.UndefinedError:
+                    continue
+                if rendered != val:
+                    ctx[key] = rendered
+                    changed = True
+        if not changed:
+            break
+    return ctx
+
+
+def _render_role_template(
+    role_dir: Path,
+    template_name: str,
+    extra_vars: dict[str, Any] | None = None,
+) -> str:
+    tpl_path = role_dir / "templates" / template_name
+    assert tpl_path.is_file(), f"Template fehlt: {tpl_path}"
+    ctx = _resolve_role_context(role_dir, extra_vars=extra_vars)
+    env = _jinja_env()
+    return env.from_string(tpl_path.read_text(encoding="utf-8")).render(ctx)
+
+
+def _resolve_value(raw: Any, defaults: dict[str, Any]) -> Any:
+    if isinstance(raw, str):
+        match = _SIMPLE_VAR_RE.match(raw.strip())
+        if match and match.group(1) in defaults:
+            return defaults[match.group(1)]
+        if _JINJA_EXPR_RE.search(raw):
+            try:
+                return _jinja_env().from_string(raw).render(defaults)
+            except jinja2.UndefinedError:
+                return raw
+    return raw
+
+
+# ---------------- 1. Sudoers-Policy ---------------- #
+
+
+def check_sudoers_policy(sudoers_text: str, rel_path: str = "dagu-inkasso.sudoers") -> list[str]:
+    """Prueft Sudoers-Allowlist auf strikte Argumentfreiheit, RunAs=root und kein docker/ALL/*."""
+    errors: list[str] = []
+    if "# MANAGED BY ANSIBLE" not in sudoers_text:
+        errors.append(f"{rel_path}: `# MANAGED BY ANSIBLE` Marker fehlt")
+
+    rule_lines: list[tuple[int, str]] = []
+    for line_no, raw_line in enumerate(sudoers_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "*" in line:
+            errors.append(f"{rel_path}:{line_no}: Wildcard `*` in Sudoers verboten: `{line}`")
+        if _DOCKER_WORD_RE.search(line):
+            errors.append(f"{rel_path}:{line_no}: Direkter `docker`-Aufruf in Sudoers verboten")
+        if "requiretty" in line:
+            errors.append(
+                f"{rel_path}:{line_no}: `requiretty`/`!requiretty` nicht verwenden (visudo-rs)"
+            )
+        if line.startswith("Defaults"):
+            if not line.startswith("Defaults:dagu "):
+                errors.append(
+                    f"{rel_path}:{line_no}: Defaults muss auf `Defaults:dagu` eingeschraenkt sein"
+                )
+            continue
+        rule_lines.append((line_no, line))
+
+    if not rule_lines:
+        errors.append(f"{rel_path}: Keine Sudoers-Regelzeile fuer `dagu` vorhanden")
+        return errors
+
+    for line_no, line in rule_lines:
+        match = _SUDOERS_RULE_RE.match(line)
+        if not match:
+            errors.append(f"{rel_path}:{line_no}: Ungueltiges/unsicheres Regelformat: `{line}`")
+            continue
+        if match.group("user") != "dagu":
+            errors.append(
+                f"{rel_path}:{line_no}: Nur User `dagu` erlaubt (`{match.group('user')}`)"
+            )
+        runas = match.group("runas").strip()
+        if runas not in {"root", "root:root"}:
+            errors.append(f"{rel_path}:{line_no}: RunAs muss `(root)` sein, gefunden `({runas})`")
+        raw_cmds = [cmd.strip() for cmd in match.group("cmds").split(",")]
+        for cmd in raw_cmds:
+            if not cmd:
+                errors.append(f"{rel_path}:{line_no}: Leerer Befehlseintrag in Kommaliste")
+                continue
+            if cmd.upper() == "ALL":
+                errors.append(f"{rel_path}:{line_no}: `NOPASSWD: ALL` verboten")
+                continue
+            if cmd not in ALLOWED_SUDOERS_COMMANDS:
+                errors.append(
+                    f"{rel_path}:{line_no}: Befehl nicht auf argumentfreier Allowlist: `{cmd}`"
+                )
+    return errors
+
+
+def validate_sudoers_with_visudo(
+    sudoers_text: str, tmp_path: Path
+) -> subprocess.CompletedProcess[str]:
+    """Validiert gerenderten Sudoers-Inhalt direkt mit `visudo -cf`."""
+    sudoers_file = tmp_path / "dagu-inkasso"
+    sudoers_file.write_text(sudoers_text, encoding="utf-8")
+    return subprocess.run(
+        [_visudo_bin(), "-cf", str(sudoers_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+# ---------------- 2. dagu-User-Policy ---------------- #
+
+
+def check_dagu_user_not_in_docker(role_dir: Path) -> list[str]:
+    """Prueft, dass System-User `dagu` (975:975) ohne `docker`-Gruppe angelegt wird."""
+    errors: list[str] = []
+    defaults = _load_role_defaults(role_dir)
+    resolved_ctx = _resolve_role_context(role_dir)
+
+    if defaults.get("dagu_user") != "dagu":
+        errors.append(f"defaults: `dagu_user` muss `dagu` sein ({defaults.get('dagu_user')!r})")
+    if defaults.get("dagu_group") != "dagu":
+        errors.append(f"defaults: `dagu_group` muss `dagu` sein ({defaults.get('dagu_group')!r})")
+    if defaults.get("dagu_uid") != 975:
+        errors.append(f"defaults: `dagu_uid` muss `975` sein ({defaults.get('dagu_uid')!r})")
+    if defaults.get("dagu_gid") != 975:
+        errors.append(f"defaults: `dagu_gid` muss `975` sein ({defaults.get('dagu_gid')!r})")
+
+    tasks = _load_role_tasks(role_dir)
+    found_group = False
+    found_user = False
+
+    for tf, task in tasks:
+        task_name = str(task.get("name", "<unnamed>"))
+        for mod in _GROUP_MODULES:
+            args = task.get(mod)
+            if not isinstance(args, dict):
+                continue
+            grp_name = str(_resolve_value(args.get("name"), resolved_ctx)).strip()
+            if grp_name == "dagu":
+                found_group = True
+                if args.get("system") is not True:
+                    errors.append(f"{tf.name} [{task_name}]: Gruppe `dagu` braucht `system: true`")
+                gid_val = str(_resolve_value(args.get("gid"), resolved_ctx)).strip()
+                if gid_val != "975":
+                    errors.append(
+                        f"{tf.name} [{task_name}]: Gruppe `dagu` braucht `gid: 975` (`{gid_val}`)"
+                    )
+
+        for mod in _USER_MODULES:
+            args = task.get(mod)
+            if not isinstance(args, dict):
+                continue
+            usr_name = str(_resolve_value(args.get("name"), resolved_ctx)).strip()
+            if usr_name != "dagu":
+                continue
+            if "groups" in args and args["groups"] not in (None, "", []):
+                raw_groups = args["groups"]
+                group_list = (
+                    [g.strip() for g in raw_groups.split(",")]
+                    if isinstance(raw_groups, str)
+                    else [str(g).strip() for g in raw_groups]
+                    if isinstance(raw_groups, list)
+                    else [str(raw_groups)]
+                )
+                if "docker" in group_list:
+                    errors.append(
+                        f"{tf.name} [{task_name}]: User `dagu` darf NIEMALS in Gruppe `docker`"
+                    )
+                else:
+                    errors.append(
+                        f"{tf.name} [{task_name}]: User `dagu` darf keine Zusatz-`groups` erhalten"
+                    )
+            if args.get("append") is True:
+                continue
+            found_user = True
+            if args.get("system") is not True:
+                errors.append(f"{tf.name} [{task_name}]: User `dagu` braucht `system: true`")
+            uid_val = str(_resolve_value(args.get("uid"), resolved_ctx)).strip()
+            if uid_val != "975":
+                errors.append(
+                    f"{tf.name} [{task_name}]: User `dagu` braucht `uid: 975` (`{uid_val}`)"
+                )
+            if args.get("shell") != "/usr/sbin/nologin":
+                errors.append(
+                    f"{tf.name} [{task_name}]: User `dagu` braucht `shell: /usr/sbin/nologin`"
+                )
+            if args.get("create_home") is not False:
+                errors.append(f"{tf.name} [{task_name}]: User `dagu` braucht `create_home: false`")
+
+        for mod in _FILE_OWNER_MODULES:
+            args = task.get(mod)
+            if not isinstance(args, dict):
+                continue
+            for attr in ("owner", "group"):
+                raw_owner = args.get(attr)
+                if raw_owner is None:
+                    continue
+                resolved_owner = _resolve_value(raw_owner, resolved_ctx)
+                if str(raw_owner).strip() in {"dagu", "{{ dagu_user }}", "{{ dagu_group }}"}:
+                    errors.append(
+                        f"{tf.name} [{task_name}]: `{attr}: {raw_owner}` nutzt symbolischen "
+                        "User/Group statt numerischer UID/GID"
+                    )
+                elif str(resolved_owner).strip() == "dagu":
+                    errors.append(
+                        f"{tf.name} [{task_name}]: `{attr}` loest zu symbolischem `dagu` auf"
+                    )
+
+    if not found_group:
+        errors.append("tasks: Systemgruppe `dagu` (975) wird nicht angelegt")
+    if not found_user:
+        errors.append("tasks: System-User `dagu` (975) wird nicht angelegt")
+    return errors
+
+
+# ---------------- 3. systemd-Unit-Hardening-Policy ---------------- #
+
+
+def _parse_systemd_directives(unit_text: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for raw_line in unit_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";", "[")) or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        directives.setdefault(key.strip(), []).append(val.strip())
+    return directives
+
+
+def check_systemd_unit_hardening(
+    unit_text: str,
+    rel_path: str = "dagu.service",
+    *,
+    allowed_rw_prefixes: tuple[str, ...] = ("/var/lib/dagu", "/var/log/dagu"),
+) -> list[str]:
+    """Prueft systemd-Hardening inkl. `NoNewPrivileges=false` ohne SUID-blockierende Direktiven."""
+    errors: list[str] = []
+    if "# MANAGED BY ANSIBLE" not in unit_text:
+        errors.append(f"{rel_path}: `# MANAGED BY ANSIBLE` Marker fehlt")
+
+    directives = _parse_systemd_directives(unit_text)
+
+    users = directives.get("User", [])
+    if users != ["dagu"]:
+        errors.append(f"{rel_path}: `User=dagu` erforderlich (gefunden: {users!r})")
+    groups = directives.get("Group", [])
+    if groups != ["dagu"]:
+        errors.append(f"{rel_path}: `Group=dagu` erforderlich (gefunden: {groups!r})")
+
+    if directives.get("ProtectSystem") != ["strict"]:
+        errors.append(f"{rel_path}: `ProtectSystem=strict` erforderlich")
+    if [v.lower() for v in directives.get("PrivateTmp", [])] != ["true"]:
+        errors.append(f"{rel_path}: `PrivateTmp=true` erforderlich")
+    if [v.lower() for v in directives.get("ProtectHome", [])] != ["true"]:
+        errors.append(f"{rel_path}: `ProtectHome=true` erforderlich")
+
+    rw_entries = directives.get("ReadWritePaths", [])
+    rw_paths = [p for entry in rw_entries for p in entry.split() if p]
+    if not rw_paths:
+        errors.append(f"{rel_path}: `ReadWritePaths=` fuer State/Logs erforderlich")
+    for rw_path in rw_paths:
+        norm = rw_path.rstrip("/") or "/"
+        if norm in _FORBIDDEN_RW_ROOTS or not any(
+            norm == prefix or norm.startswith(prefix.rstrip("/") + "/")
+            for prefix in allowed_rw_prefixes
+        ):
+            errors.append(
+                f"{rel_path}: Unzulaessiger `ReadWritePaths`-Eintrag `{rw_path}` "
+                f"(nur {allowed_rw_prefixes} erlaubt)"
+            )
+
+    nnp_vals = [v.lower() for v in directives.get("NoNewPrivileges", [])]
+    if nnp_vals != ["false"]:
+        errors.append(
+            f"{rel_path}: `NoNewPrivileges=false` muss explizit gesetzt sein, damit setuid-`sudo` "
+            f"nicht vom Kernel blockiert wird (gefunden: {nnp_vals!r})"
+        )
+
+    if "SystemCallFilter" in directives:
+        errors.append(f"{rel_path}: `SystemCallFilter=` impliziert NoNewPrivileges/bricht sudo")
+    for key in sorted(_FORBIDDEN_SUID_BLOCKERS):
+        vals = [v.lower() for v in directives.get(key, [])]
+        if any(v != "false" for v in vals):
+            errors.append(
+                f"{rel_path}: `{key}` blockiert setuid-`sudo` (impliziert PR_SET_NO_NEW_PRIVS)"
+            )
+
+    exec_starts = directives.get("ExecStart", [])
+    if not exec_starts:
+        errors.append(f"{rel_path}: `ExecStart=` fehlt")
+    for cmd in exec_starts:
+        if any(bad in cmd for bad in ("0.0.0.0", "::")):  # noqa: S104 -- Bind-Verbot pruefen
+            errors.append(f"{rel_path}: `ExecStart` darf nicht auf 0.0.0.0 oder :: binden")
+
+    return errors
+
+
+# ---------------- 4. Bind-Address- & Config-Hardening-Policy ---------------- #
+
+
+def check_dagu_config_hardening(
+    config_text: str,
+    *,
+    defaults: dict[str, Any] | None = None,
+    unit_text: str | None = None,
+    rel_path: str = "config.yaml",
+) -> list[str]:
+    """Prueft Loopback-Bind-Adresse und Dagu-Hardening-Flags in Config, Defaults und Unit."""
+    errors: list[str] = []
+    if "# MANAGED BY ANSIBLE" not in config_text:
+        errors.append(f"{rel_path}: `# MANAGED BY ANSIBLE` Marker fehlt")
+
+    if defaults is not None:
+        raw_bind = str(defaults.get("dagu_bind_host", "")).strip()
+        if raw_bind in _FORBIDDEN_BIND_HOSTS or raw_bind != "127.0.0.1":
+            errors.append(f"defaults: `dagu_bind_host` muss `127.0.0.1` sein ({raw_bind!r})")
+        raw_port = defaults.get("dagu_bind_port")
+        if (
+            isinstance(raw_port, bool)
+            or not isinstance(raw_port, int)
+            or not (1024 <= raw_port <= 65535)
+        ):
+            errors.append(f"defaults: `dagu_bind_port` ungueltig ({raw_port!r})")
+
+    if unit_text is not None and any(
+        bad in unit_text
+        for bad in ("0.0.0.0", "::")  # noqa: S104 -- Bind-Verbot pruefen
+    ):
+        errors.append("dagu.service: Verbotene Wildcard-Bind-Adresse (0.0.0.0 / ::) gefunden")
+
+    if any(
+        bad in config_text
+        for bad in ("0.0.0.0", "::")  # noqa: S104 -- Bind-Verbot pruefen
+    ):
+        errors.append(f"{rel_path}: Verbotene Wildcard-Bind-Adresse (0.0.0.0 / ::) gefunden")
+
+    try:
+        data = yaml.safe_load(config_text)
+    except yaml.YAMLError as exc:
+        errors.append(f"{rel_path}: Ungueltiges YAML: {exc}")
+        return errors
+
+    if not isinstance(data, dict):
+        errors.append(f"{rel_path}: Root-Objekt muss ein Mapping sein")
+        return errors
+
+    host = str(data.get("host", "")).strip()
+    if host in _FORBIDDEN_BIND_HOSTS or host != "127.0.0.1":
+        errors.append(f"{rel_path}: `host` muss `127.0.0.1` sein (gefunden: {host!r})")
+
+    port = data.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1024 <= port <= 65535):
+        errors.append(f"{rel_path}: `port` muss in 1024..65535 liegen (gefunden: {port!r})")
+
+    perms = data.get("permissions")
+    if not isinstance(perms, dict) or perms.get("write_dags") is not False:
+        errors.append(f"{rel_path}: `permissions.write_dags: false` erforderlich")
+
+    terminal = data.get("terminal")
+    if not isinstance(terminal, dict) or terminal.get("enabled") is not False:
+        errors.append(f"{rel_path}: `terminal.enabled: false` erforderlich")
+
+    coordinator = data.get("coordinator")
+    if not isinstance(coordinator, dict) or coordinator.get("enabled") is not False:
+        errors.append(f"{rel_path}: `coordinator.enabled: false` erforderlich")
+
+    if data.get("check_updates") is not False:
+        errors.append(f"{rel_path}: `check_updates: false` erforderlich")
+    if data.get("allow_web_upgrade") is not False:
+        errors.append(f"{rel_path}: `allow_web_upgrade: false` erforderlich")
+
+    queues = data.get("queues")
+    if not isinstance(queues, dict) or queues.get("enabled") is not True:
+        errors.append(f"{rel_path}: `queues.enabled: true` erforderlich")
+    else:
+        q_cfg = queues.get("config")
+        inkasso_q = [
+            entry
+            for entry in (q_cfg if isinstance(q_cfg, list) else [])
+            if isinstance(entry, dict) and entry.get("name") == "inkasso"
+        ]
+        if not inkasso_q or inkasso_q[0].get("max_concurrency") != 1:
+            errors.append(f"{rel_path}: Queue `inkasso` mit `max_concurrency: 1` erforderlich")
+
+    return errors
+
+
+# ---------------- 5. SHA256-Pinning-Policy ---------------- #
+
+
+def check_dagu_sha256_pinning(role_dir: Path) -> list[str]:
+    """Prueft 64-Hex-SHA256-Pinning in `defaults/main.yml` und `get_url`-Tasks."""
+    errors: list[str] = []
+    defaults = _load_role_defaults(role_dir)
+    ctx = _resolve_role_context(role_dir)
+
+    raw_sha = str(defaults.get("dagu_archive_sha256", "")).strip()
+    if not _SHA256_HEX_RE.match(raw_sha):
+        errors.append(
+            f"defaults: `dagu_archive_sha256` muss 64 lowercase-Hex-Zeichen haben ({raw_sha!r})"
+        )
+
+    get_url_count = 0
+    for tf, task in _load_role_tasks(role_dir):
+        task_name = str(task.get("name", "<unnamed>"))
+        for mod in _GET_URL_MODULES:
+            args = task.get(mod)
+            if not isinstance(args, dict):
+                continue
+            get_url_count += 1
+            raw_checksum = args.get("checksum")
+            resolved_checksum = (
+                str(_resolve_value(raw_checksum, ctx)).strip()
+                if isinstance(raw_checksum, str)
+                else ""
+            )
+            if not _PINNED_SHA256_RE.match(resolved_checksum):
+                errors.append(
+                    f"{tf.name} [{task_name}]: `get_url` ohne gepinnten `sha256:<64hex>`-Digest "
+                    f"({raw_checksum!r})"
+                )
+
+    if get_url_count == 0:
+        errors.append("tasks: Kein `get_url`-Task fuer gepinnten Dagu-Download gefunden")
+    return errors
+
+
+# ---------------- 6. DAG-YAML-Policy ---------------- #
+
+
+def _is_valid_cron_field(field: str, min_val: int, max_val: int) -> bool:
+    if not field:
+        return False
+    for part in field.split(","):
+        if not part:
+            return False
+        base, sep, step_str = part.partition("/")
+        if sep and (not step_str.isdigit() or int(step_str) < 1):
+            return False
+        if base == "*":
+            continue
+        if "-" in base:
+            start_s, dash_sep, end_s = base.partition("-")
+            if not dash_sep or not start_s.isdigit() or not end_s.isdigit():
+                return False
+            start_i, end_i = int(start_s), int(end_s)
+            if not (min_val <= start_i <= end_i <= max_val):
+                return False
+        elif base.isdigit():
+            val = int(base)
+            if not (min_val <= val <= max_val):
+                return False
+        else:
+            return False
+    return True
+
+
+def is_valid_five_field_cron(expr: str) -> bool:
+    """Validiert eine 5-Feld-Cron-Expression (Minute Stunde Tag Monat Wochentag)."""
+    fields = expr.strip().split()
+    if len(fields) != 5:
+        return False
+    bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+    return all(_is_valid_cron_field(f, lo, hi) for f, (lo, hi) in zip(fields, bounds, strict=True))
+
+
+def check_dagu_dag_policy(dag_text: str, rel_path: str) -> list[str]:
+    """Prueft Dagu-DAG-YAML auf `# MANAGED BY ANSIBLE`, Cron, Allowlist, `depends`, Fail-Fast."""
+    errors: list[str] = []
+    if "# MANAGED BY ANSIBLE" not in dag_text:
+        errors.append(f"{rel_path}: `# MANAGED BY ANSIBLE` Marker fehlt")
+
+    if "drift" in rel_path.lower():
+        errors.append(f"{rel_path}: Drift-Check-DAG ist laut ADR 0001 verboten")
+
+    errors.extend(sp.scan_text_for_secrets(dag_text, filename=rel_path))
+
+    try:
+        data = yaml.safe_load(dag_text)
+    except yaml.YAMLError as exc:
+        errors.append(f"{rel_path}: Ungueltiges YAML: {exc}")
+        return errors
+
+    if not isinstance(data, dict):
+        errors.append(f"{rel_path}: Root-Objekt muss ein Mapping sein")
+        return errors
+
+    name = str(data.get("name", "")).strip()
+    desc = str(data.get("description", "")).strip()
+    if not name:
+        errors.append(f"{rel_path}: `name` fehlt")
+    if "drift" in name.lower() or "drift" in desc.lower():
+        errors.append(f"{rel_path}: Drift-Check-DAG verboten (`{name}`)")
+
+    if "continue_on" in data:
+        errors.append(f"{rel_path}: Top-Level `continue_on` verboten (Fail-Fast erforderlich)")
+
+    schedule = str(data.get("schedule", "")).strip()
+    if not is_valid_five_field_cron(schedule):
+        errors.append(f"{rel_path}: Ungueltige 5-Feld-Cron-Expression: `{schedule}`")
+
+    if data.get("queue") != "inkasso":
+        errors.append(f"{rel_path}: `queue: inkasso` erforderlich ({data.get('queue')!r})")
+    if data.get("overlap_policy") != "skip":
+        errors.append(
+            f"{rel_path}: `overlap_policy: skip` erforderlich ({data.get('overlap_policy')!r})"
+        )
+
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        errors.append(f"{rel_path}: Mindestens ein Step erforderlich")
+        return errors
+
+    step_map: dict[str, dict[str, Any]] = {}
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            errors.append(f"{rel_path}: Step #{idx + 1} muss ein Mapping sein")
+            continue
+        step_name = str(step.get("name", f"step-{idx + 1}")).strip()
+        step_map[step_name] = step
+
+        if "continue_on" in step:
+            errors.append(f"{rel_path} [{step_name}]: `continue_on` verboten (Fail-Fast)")
+
+        raw_cmd = step.get("command")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            errors.append(f"{rel_path} [{step_name}]: `command` fehlt")
+            continue
+        cmd = raw_cmd.strip()
+        if _SHELL_METACHAR_RE.search(cmd):
+            errors.append(
+                f"{rel_path} [{step_name}]: Shell-Metazeichen/Chaining in `command` verboten"
+            )
+        if _DOCKER_WORD_RE.search(cmd):
+            errors.append(f"{rel_path} [{step_name}]: Direkter `docker`-Aufruf im DAG verboten")
+        if cmd not in ALLOWED_DAG_STEP_COMMANDS:
+            errors.append(f"{rel_path} [{step_name}]: Nicht-allowlistetes Kommando `{cmd}`")
+
+    if "inkasso-tick" not in step_map:
+        errors.append(f"{rel_path}: Pflicht-Step `inkasso-tick` fehlt")
+    if "inkasso-dq" not in step_map:
+        errors.append(f"{rel_path}: Pflicht-Step `inkasso-dq` fehlt")
+    else:
+        raw_deps = step_map["inkasso-dq"].get("depends")
+        deps: list[str]
+        if isinstance(raw_deps, str):
+            deps = [raw_deps.strip()]
+        elif isinstance(raw_deps, list):
+            deps = [str(d).strip() for d in raw_deps]
+        else:
+            deps = []
+        if "inkasso-tick" not in deps:
+            errors.append(
+                f"{rel_path} [inkasso-dq]: Explizite Abhaengigkeit `depends: [inkasso-tick]` fehlt"
+            )
+
+    return errors
+
+
+# ---------------- 7. Wrapper-Skript-Policy & ShellCheck ---------------- #
+
+
+def check_wrapper_script_policy(script_text: str, script_name: str) -> list[str]:
+    """Prueft gerenderte Wrapper-Skripte auf Haertung, Argumentablehnung und Invarianten."""
+    errors: list[str] = []
+    lines = script_text.splitlines()
+    if not lines or not lines[0].startswith("#!/usr/bin/env bash"):
+        errors.append(f"{script_name}: Shebang `#!/usr/bin/env bash` fehlt")
+    if "# MANAGED BY ANSIBLE" not in script_text:
+        errors.append(f"{script_name}: `# MANAGED BY ANSIBLE` Marker fehlt")
+    if "set -euo pipefail" not in script_text:
+        errors.append(f"{script_name}: `set -euo pipefail` fehlt")
+    if "$# -ne 0" not in script_text and "$# != 0" not in script_text:
+        errors.append(f"{script_name}: Argument-Abweisung (`$# -ne 0`) fehlt")
+    if ".env.pg" in script_text or ".env.sim" in script_text:
+        errors.append(f"{script_name}: Wrapper darf weder `.env.pg` noch `.env.sim` direkt laden")
+
+    for flag in ("--read-only", "no-new-privileges:true", ".env.ro"):
+        if flag not in script_text:
+            errors.append(f"{script_name}: Container-Haertungsflag `{flag}` fehlt")
+    if "--cap-drop ALL" not in script_text and "--cap-drop=ALL" not in script_text:
+        errors.append(f"{script_name}: Container-Haertungsflag `--cap-drop ALL` fehlt")
+
+    normalized = " ".join(script_text.replace("\\\n", " ").split())
+    if "tick" in script_name:
+        if "flock" not in script_text:
+            errors.append(f"{script_name}: `flock`-Concurrency-Lock fehlt")
+        if "[0-9]{4}-[0-9]{2}-[0-9]{2}" not in script_text:
+            errors.append(f"{script_name}: Strikte Stichtag-Formatpruefung fehlt")
+        if "inkasso-sim" not in normalized or not re.search(r"\btick\s+--stichtag\b", normalized):
+            errors.append(f"{script_name}: `inkasso-sim tick --stichtag` Aufruf fehlt")
+
+    if "dq" in script_name and (
+        "dq_check.py" not in normalized or not re.search(r"dq_check\.py\s+--db\b", normalized)
+    ):
+        errors.append(f"{script_name}: `dq_check.py --db` Aufruf fehlt")
+
+    return errors
+
+
+def validate_shell_script_syntax_and_lint(script_text: str, script_path: Path) -> None:
+    """Fuehrt `bash -n` (immer) und `shellcheck` (wenn installiert / Pflicht in CI) aus."""
+    script_path.write_text(script_text, encoding="utf-8")
+    bash_res = subprocess.run(
+        ["bash", "-n", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bash_res.returncode == 0, (
+        f"bash -n fehlgeschlagen ({script_path.name}):\n{bash_res.stderr}"
+    )
+
+    shellcheck_bin = shutil.which("shellcheck")
+    if os.environ.get("CI") == "true" or os.environ.get("GITHUB_ACTIONS") == "true":
+        assert shellcheck_bin is not None, "shellcheck muss in CI verfuegbar sein"
+    if shellcheck_bin is not None:
+        sc_res = subprocess.run(
+            [shellcheck_bin, str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sc_res.returncode == 0, (
+            f"shellcheck fehlgeschlagen ({script_path.name}):\n{sc_res.stdout}\n{sc_res.stderr}"
+        )
+
+
+# ---------------- Unit- & Negativtests (laufen ohne `ansible/roles/dagu`) ---------------- #
+
+
+def test_sudoers_policy_positive_and_negative(tmp_path: Path) -> None:
+    good = (
+        "# MANAGED BY ANSIBLE\n"
+        "Defaults:dagu env_reset, "
+        'secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+        'dagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-tick "", '
+        '/usr/local/sbin/inkasso-run-dq ""\n'
+    )
+    assert check_sudoers_policy(good) == []
+    visudo_ok = validate_sudoers_with_visudo(good, tmp_path)
+    assert visudo_ok.returncode == 0, visudo_ok.stderr
+
+    bad_cases = [
+        'dagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-tick ""\n',
+        '# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-* ""\n',
+        "# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-tick\n",
+        "# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-tick --bad\n",
+        '# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: /usr/bin/docker ""\n',
+        "# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: ALL\n",
+        '# MANAGED BY ANSIBLE\ndagu ALL=(ALL) NOPASSWD: /usr/local/sbin/inkasso-run-tick ""\n',
+        '# MANAGED BY ANSIBLE\ndagu ALL=(ALL:ALL) NOPASSWD: /usr/local/sbin/inkasso-run-tick ""\n',
+        '# MANAGED BY ANSIBLE\ndagu ALL=(root) NOPASSWD: /usr/local/sbin/unknown-cmd ""\n',
+        (
+            "# MANAGED BY ANSIBLE\nDefaults !requiretty\n"
+            'dagu ALL=(root) NOPASSWD: /usr/local/sbin/inkasso-run-tick ""\n'
+        ),
+    ]
+    for case in bad_cases:
+        assert check_sudoers_policy(case), f"Negativfall nicht erkannt: {case!r}"
+
+    bad_syntax = "# MANAGED BY ANSIBLE\ndagu ALL=(root NOPASSWD: /usr/local/sbin/inkasso-run-tick\n"
+    assert validate_sudoers_with_visudo(bad_syntax, tmp_path).returncode != 0
+
+
+def _write_synthetic_dagu_role(
+    role_dir: Path,
+    *,
+    extra_user_groups: str | None = None,
+    symbolic_owner: bool = False,
+    sha256: str = EXPECTED_DAGU_SHA256,
+    get_url_checksum: str = "sha256:{{ dagu_archive_sha256 }}",
+) -> None:
+    (role_dir / "defaults").mkdir(parents=True, exist_ok=True)
+    (role_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    (role_dir / "defaults" / "main.yml").write_text(
+        "---\ndagu_user: dagu\ndagu_group: dagu\ndagu_uid: 975\ndagu_gid: 975\n"
+        f'dagu_version: "{EXPECTED_DAGU_VERSION}"\n'
+        f'dagu_archive_sha256: "{sha256}"\n'
+        'dagu_bind_host: "127.0.0.1"\ndagu_bind_port: 8080\n',
+        encoding="utf-8",
+    )
+    owner_expr = '"{{ dagu_user }}"' if symbolic_owner else '"{{ dagu_uid }}"'
+    groups_line = f"    groups: {extra_user_groups}\n" if extra_user_groups else ""
+    checksum_line = f'    checksum: "{get_url_checksum}"\n' if get_url_checksum else ""
+    (role_dir / "tasks" / "main.yml").write_text(
+        "---\n"
+        "- name: Create dagu group\n"
+        "  ansible.builtin.group:\n"
+        '    name: "{{ dagu_group }}"\n'
+        '    gid: "{{ dagu_gid }}"\n'
+        "    system: true\n"
+        "- name: Create dagu user\n"
+        "  ansible.builtin.user:\n"
+        '    name: "{{ dagu_user }}"\n'
+        '    uid: "{{ dagu_uid }}"\n'
+        '    group: "{{ dagu_group }}"\n'
+        "    system: true\n"
+        "    shell: /usr/sbin/nologin\n"
+        "    create_home: false\n"
+        f"{groups_line}"
+        "- name: State dir\n"
+        "  ansible.builtin.file:\n"
+        "    path: /var/lib/dagu\n"
+        "    state: directory\n"
+        f"    owner: {owner_expr}\n"
+        '    group: "{{ dagu_gid }}"\n'
+        "- name: Download dagu\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/dagu.tar.gz\n"
+        "    dest: /var/cache/dagu/dagu.tar.gz\n"
+        f"{checksum_line}",
+        encoding="utf-8",
+    )
+
+
+def test_service_user_policy_positive_and_negative(tmp_path: Path) -> None:
+    good_role = tmp_path / "good_role"
+    _write_synthetic_dagu_role(good_role)
+    assert check_dagu_user_not_in_docker(good_role) == []
+
+    bad_docker = tmp_path / "bad_docker"
+    _write_synthetic_dagu_role(bad_docker, extra_user_groups="docker")
+    hits_docker = check_dagu_user_not_in_docker(bad_docker)
+    assert any("docker" in h for h in hits_docker)
+
+    bad_owner = tmp_path / "bad_owner"
+    _write_synthetic_dagu_role(bad_owner, symbolic_owner=True)
+    hits_owner = check_dagu_user_not_in_docker(bad_owner)
+    assert any("numerischer UID/GID" in h for h in hits_owner)
+
+
+def test_systemd_unit_hardening_positive_and_negative() -> None:
+    good_unit = (
+        "# MANAGED BY ANSIBLE\n"
+        "[Unit]\nDescription=Dagu\n"
+        "[Service]\n"
+        "User=dagu\nGroup=dagu\n"
+        "ExecStart=/usr/local/bin/dagu start-all --config /etc/dagu/config.yaml\n"
+        "ProtectSystem=strict\n"
+        "PrivateTmp=true\n"
+        "ProtectHome=true\n"
+        "ReadWritePaths=/var/lib/dagu /var/log/dagu\n"
+        "NoNewPrivileges=false\n"
+    )
+    assert check_systemd_unit_hardening(good_unit) == []
+
+    bad_variants = [
+        good_unit.replace("# MANAGED BY ANSIBLE\n", ""),
+        good_unit.replace("User=dagu", "User=root"),
+        good_unit.replace("ProtectSystem=strict", "ProtectSystem=full"),
+        good_unit.replace("PrivateTmp=true\n", ""),
+        good_unit.replace("ProtectHome=true\n", ""),
+        good_unit.replace("ReadWritePaths=/var/lib/dagu /var/log/dagu", "ReadWritePaths=/etc"),
+        good_unit.replace("ReadWritePaths=/var/lib/dagu /var/log/dagu\n", ""),
+        good_unit.replace("NoNewPrivileges=false", "NoNewPrivileges=true"),
+        good_unit.replace("NoNewPrivileges=false\n", ""),
+        good_unit + "RestrictSUIDSGID=true\n",
+        good_unit + "SystemCallFilter=@system-service\n",
+        good_unit + "MemoryDenyWriteExecute=true\n",
+        good_unit + "PrivateDevices=true\n",
+        good_unit + "ProtectKernelTunables=true\n",
+        good_unit + "ProtectKernelModules=true\n",
+        good_unit + "ProtectControlGroups=true\n",
+        good_unit + "LockPersonality=true\n",
+    ]
+    for bad in bad_variants:
+        assert check_systemd_unit_hardening(bad), f"Unsichere Unit nicht erkannt:\n{bad}"
+
+
+def test_config_hardening_positive_and_negative() -> None:
+    good_cfg = (
+        "# MANAGED BY ANSIBLE\n"
+        'host: "127.0.0.1"\n'
+        "port: 8080\n"
+        "check_updates: false\n"
+        "allow_web_upgrade: false\n"
+        "permissions:\n  write_dags: false\n  run_dags: true\n"
+        "terminal:\n  enabled: false\n"
+        "coordinator:\n  enabled: false\n"
+        "queues:\n  enabled: true\n  config:\n    - name: inkasso\n      max_concurrency: 1\n"
+    )
+    assert (
+        check_dagu_config_hardening(
+            good_cfg,
+            defaults={"dagu_bind_host": "127.0.0.1", "dagu_bind_port": 8080},
+            unit_text="ExecStart=/usr/local/bin/dagu start-all",
+        )
+        == []
+    )
+
+    bad_cfgs = [
+        good_cfg.replace("# MANAGED BY ANSIBLE\n", ""),
+        good_cfg.replace('"127.0.0.1"', '"0.0.0.0"'),
+        good_cfg.replace('"127.0.0.1"', '"::"'),
+        good_cfg.replace('"127.0.0.1"', '""'),
+        good_cfg.replace("write_dags: false", "write_dags: true"),
+        good_cfg.replace("terminal:\n  enabled: false", "terminal:\n  enabled: true"),
+        good_cfg.replace("coordinator:\n  enabled: false", "coordinator:\n  enabled: true"),
+        good_cfg.replace("check_updates: false", "check_updates: true"),
+        good_cfg.replace("allow_web_upgrade: false", "allow_web_upgrade: true"),
+        good_cfg.replace("max_concurrency: 1", "max_concurrency: 2"),
+    ]
+    for bad in bad_cfgs:
+        assert check_dagu_config_hardening(bad), f"Unsichere Config nicht erkannt:\n{bad}"
+
+    assert check_dagu_config_hardening(
+        good_cfg,
+        defaults={
+            "dagu_bind_host": "0.0.0.0",  # noqa: S104 -- Negativtest fuer Wildcard-Bind
+            "dagu_bind_port": 8080,
+        },
+    )
+    assert check_dagu_config_hardening(
+        good_cfg,
+        unit_text="ExecStart=/usr/local/bin/dagu start-all --host 0.0.0.0",  # noqa: S104 -- Negativtest fuer Wildcard-Bind
+    )
+
+
+def test_sha256_pinning_policy_positive_and_negative(tmp_path: Path) -> None:
+    good_role = tmp_path / "good_sha"
+    _write_synthetic_dagu_role(good_role)
+    assert check_dagu_sha256_pinning(good_role) == []
+
+    bad_short = tmp_path / "bad_short"
+    _write_synthetic_dagu_role(bad_short, sha256="deadbeef")
+    assert check_dagu_sha256_pinning(bad_short)
+
+    bad_url_checksum = tmp_path / "bad_url_cs"
+    _write_synthetic_dagu_role(
+        bad_url_checksum, get_url_checksum="sha256:https://example.invalid/SHA256SUMS"
+    )
+    assert check_dagu_sha256_pinning(bad_url_checksum)
+
+    bad_missing = tmp_path / "bad_missing"
+    _write_synthetic_dagu_role(bad_missing, get_url_checksum="")
+    assert check_dagu_sha256_pinning(bad_missing)
+
+
+def test_dag_policy_positive_and_negative() -> None:
+    good_dag = (
+        "# MANAGED BY ANSIBLE\n"
+        "name: inkasso-daily\n"
+        "description: Taeglicher Tick + DQ\n"
+        'schedule: "15 3 * * *"\n'
+        "queue: inkasso\n"
+        "overlap_policy: skip\n"
+        "steps:\n"
+        "  - name: inkasso-tick\n"
+        "    command: sudo -n /usr/local/sbin/inkasso-run-tick\n"
+        "  - name: inkasso-dq\n"
+        "    command: sudo -n /usr/local/sbin/inkasso-run-dq\n"
+        "    depends:\n"
+        "      - inkasso-tick\n"
+    )
+    assert check_dagu_dag_policy(good_dag, "dagu/inkasso-daily.yaml") == []
+
+    secret_key = "api_" + "key"
+    secret_val = "sk-" + "proj-" + "0123456789abcdef0123"
+    bad_dags = [
+        (good_dag.replace("# MANAGED BY ANSIBLE\n", ""), "dagu/inkasso-daily.yaml"),
+        (good_dag, "dagu/drift-check.yaml"),
+        (good_dag.replace("name: inkasso-daily", "name: vm103-drift-check"), "dagu/x.yaml"),
+        (
+            good_dag.replace("sudo -n /usr/local/sbin/inkasso-run-tick", "docker run alpine"),
+            "dagu/x.yaml",
+        ),
+        (
+            good_dag.replace(
+                "sudo -n /usr/local/sbin/inkasso-run-tick",
+                "sudo -n /usr/local/sbin/inkasso-run-tick && id",
+            ),
+            "dagu/x.yaml",
+        ),
+        (
+            good_dag.replace(
+                "sudo -n /usr/local/sbin/inkasso-run-tick",
+                "sudo -n /usr/local/sbin/inkasso-run-tick --force",
+            ),
+            "dagu/x.yaml",
+        ),
+        (good_dag.replace("    depends:\n      - inkasso-tick\n", ""), "dagu/x.yaml"),
+        (good_dag + "    continue_on:\n      failure: true\n", "dagu/x.yaml"),
+        (good_dag.replace('"15 3 * * *"', '"15 3 * *"'), "dagu/x.yaml"),
+        (good_dag.replace('"15 3 * * *"', '"99 3 * * *"'), "dagu/x.yaml"),
+        (good_dag + f'env:\n  - {secret_key}: "{secret_val}"\n', "dagu/x.yaml"),
+    ]
+    for bad_text, rel in bad_dags:
+        assert check_dagu_dag_policy(bad_text, rel), f"Fehlerhafter DAG nicht erkannt ({rel})"
+
+
+def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
+    good_tick = (
+        "#!/usr/bin/env bash\n"
+        "# MANAGED BY ANSIBLE\n"
+        "set -euo pipefail\n"
+        'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
+        "exec 9>/run/lock/inkasso-run-tick.lock\n"
+        "flock -n 9 || exit 3\n"
+        "stichtag=$(docker run --rm --user 1000:1000 --read-only --cap-drop ALL "
+        "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
+        "homelab-inkasso-sim:0.1.0 -c 'pass')\n"
+        '[[ "${stichtag}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1\n'
+        "docker compose -f /opt/stacks/inkasso/compose.yml --profile sim run --rm --no-deps "
+        'inkasso-sim tick --stichtag "${stichtag}"\n'
+    )
+    good_dq = (
+        "#!/usr/bin/env bash\n"
+        "# MANAGED BY ANSIBLE\n"
+        "set -euo pipefail\n"
+        'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
+        "exec docker run --rm --user 1000:1000 --read-only --cap-drop ALL "
+        "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
+        "homelab-inkasso-sim:0.1.0 /app/dq_check.py --db --host inkasso-pg --port 5432\n"
+    )
+    assert check_wrapper_script_policy(good_tick, "inkasso-run-tick") == []
+    assert check_wrapper_script_policy(good_dq, "inkasso-run-dq") == []
+    validate_shell_script_syntax_and_lint(good_tick, tmp_path / "inkasso-run-tick")
+    validate_shell_script_syntax_and_lint(good_dq, tmp_path / "inkasso-run-dq")
+
+    bad_wrappers = [
+        (good_tick.replace("# MANAGED BY ANSIBLE\n", ""), "inkasso-run-tick"),
+        (good_tick.replace("set -euo pipefail\n", ""), "inkasso-run-tick"),
+        (good_tick.replace("if [[ $# -ne 0 ]]", "if false"), "inkasso-run-tick"),
+        (good_tick.replace("flock -n 9 || exit 3\n", ""), "inkasso-run-tick"),
+        (good_dq.replace("--read-only ", ""), "inkasso-run-dq"),
+        (good_dq.replace("--cap-drop ALL ", ""), "inkasso-run-dq"),
+        (good_dq.replace("no-new-privileges:true ", ""), "inkasso-run-dq"),
+        (good_dq.replace(".env.ro", ".env.pg"), "inkasso-run-dq"),
+    ]
+    for bad_text, name in bad_wrappers:
+        assert check_wrapper_script_policy(bad_text, name), (
+            f"Unsicherer Wrapper nicht erkannt ({name})"
+        )
+
+
+def test_repo_dag_files_meet_policy() -> None:
+    dag_files = sorted([*DAGS_DIR.glob("*.yaml"), *DAGS_DIR.glob("*.yml")])
+    assert dag_files, "Mindestens ein DAG unter dagu/ erwartet"
+    errors: list[str] = []
+    for path in dag_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        errors.extend(check_dagu_dag_policy(path.read_text(encoding="utf-8"), rel))
+    assert not errors, "Dagu-DAG-Policy-Verstoesse:\n" + "\n".join(errors)
+
+
+# ---------------- 8. Rollen-Integrationstests (`ansible/roles/dagu`) ---------------- #
+
+
+def test_ansible_role_sudoers_policy_and_visudo(tmp_path: Path) -> None:
+    rendered = _render_role_template(DAGU_ROLE_DIR, "dagu-inkasso.sudoers.j2")
+    errors = check_sudoers_policy(rendered, "ansible/roles/dagu/templates/dagu-inkasso.sudoers.j2")
+    assert not errors, "Sudoers-Policy-Verstoesse:\n" + "\n".join(errors)
+    for required_cmd in ALLOWED_SUDOERS_COMMANDS:
+        assert required_cmd in rendered, f"Allowlist-Befehl fehlt in Sudoers: {required_cmd}"
+
+    visudo_res = validate_sudoers_with_visudo(rendered, tmp_path)
+    assert visudo_res.returncode == 0, f"visudo -cf fehlgeschlagen:\n{visudo_res.stderr}"
+
+
+def test_ansible_role_service_user_not_in_docker() -> None:
+    errors = check_dagu_user_not_in_docker(DAGU_ROLE_DIR)
+    assert not errors, "dagu-User-Policy-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_ansible_role_systemd_unit_hardening() -> None:
+    rendered = _render_role_template(DAGU_ROLE_DIR, "dagu.service.j2")
+    errors = check_systemd_unit_hardening(rendered, "ansible/roles/dagu/templates/dagu.service.j2")
+    assert not errors, "systemd-Hardening-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_ansible_role_bind_address_and_config_hardening() -> None:
+    defaults = _load_role_defaults(DAGU_ROLE_DIR)
+    cfg_rendered = _render_role_template(DAGU_ROLE_DIR, "config.yaml.j2")
+    unit_rendered = _render_role_template(DAGU_ROLE_DIR, "dagu.service.j2")
+    errors = check_dagu_config_hardening(
+        cfg_rendered,
+        defaults=defaults,
+        unit_text=unit_rendered,
+        rel_path="ansible/roles/dagu/templates/config.yaml.j2",
+    )
+    assert not errors, "Config/Bind-Hardening-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_ansible_role_sha256_pinning() -> None:
+    defaults = _load_role_defaults(DAGU_ROLE_DIR)
+    assert defaults.get("dagu_version") == EXPECTED_DAGU_VERSION
+    assert defaults.get("dagu_archive_sha256") == EXPECTED_DAGU_SHA256
+    errors = check_dagu_sha256_pinning(DAGU_ROLE_DIR)
+    assert not errors, "SHA256-Pinning-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
+    for tpl_name, script_name in (
+        ("inkasso-run-tick.sh.j2", "inkasso-run-tick"),
+        ("inkasso-run-dq.sh.j2", "inkasso-run-dq"),
+    ):
+        rendered = _render_role_template(DAGU_ROLE_DIR, tpl_name)
+        errors = check_wrapper_script_policy(rendered, script_name)
+        assert not errors, f"Wrapper-Policy-Verstoesse ({tpl_name}):\n" + "\n".join(errors)
+        validate_shell_script_syntax_and_lint(rendered, tmp_path / script_name)
+
+
+def _run_role_check_mode(
+    tmp_path: Path, *, precreate_upgrade_files: bool
+) -> subprocess.CompletedProcess[str]:
+    assert (DAGU_ROLE_DIR / "tasks" / "main.yml").is_file(), (
+        f"Dagu-Rolle fehlt unter {DAGU_ROLE_DIR}"
+    )
+    local_user, local_group = _verified_local_user_and_group()
+    root_dir = tmp_path / ("upgrade" if precreate_upgrade_files else "fresh")
+    config_dir = root_dir / "etc_dagu"
+    dags_dir = config_dir / "dags"
+    state_dir = root_dir / "var_lib_dagu"
+    log_dir = root_dir / "var_log_dagu"
+    cache_dir = root_dir / "var_cache_dagu"
+    systemd_dir = root_dir / "etc_systemd_system"
+    sudoers_dir = root_dir / "etc_sudoers_d"
+    wrapper_dir = root_dir / "usr_local_sbin"
+    bin_dir = root_dir / "usr_local_bin"
+
+    for pre_dir in (systemd_dir, sudoers_dir, wrapper_dir, bin_dir):
+        pre_dir.mkdir(parents=True, exist_ok=True)
+
+    if precreate_upgrade_files:
+        for d in (config_dir, dags_dir, state_dir, log_dir, cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (config_dir / "config.yaml").write_text("# old config\n", encoding="utf-8")
+        (systemd_dir / "dagu.service").write_text("# old unit\n", encoding="utf-8")
+        (sudoers_dir / "dagu-inkasso").write_text("# old sudoers\n", encoding="utf-8")
+        (wrapper_dir / "inkasso-run-tick").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (wrapper_dir / "inkasso-run-dq").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+    playbook = tmp_path / f"check_dagu_{'upgrade' if precreate_upgrade_files else 'fresh'}.yml"
+    playbook.write_text(
+        "---\n"
+        "- name: Lokaler Check-Mode-Smoke-Test fuer dagu-Rolle\n"
+        "  hosts: localhost\n"
+        "  connection: local\n"
+        "  gather_facts: false\n"
+        "  become: false\n"
+        "  roles:\n"
+        "    - role: dagu\n",
+        encoding="utf-8",
+    )
+
+    extra_vars: dict[str, Any] = {
+        "dagu_bin_path": str(bin_dir / "dagu"),
+        "dagu_cache_dir": str(cache_dir),
+        "dagu_config_dir": str(config_dir),
+        "dagu_dags_dir": str(dags_dir),
+        "dagu_state_dir": str(state_dir),
+        "dagu_data_dir": str(state_dir / "data"),
+        "dagu_log_dir": str(log_dir),
+        "dagu_systemd_unit_path": str(systemd_dir / "dagu.service"),
+        "dagu_sudoers_path": str(sudoers_dir / "dagu-inkasso"),
+        "dagu_wrapper_dir": str(wrapper_dir),
+        "dagu_dags_src": str(DAGS_DIR),
+        "dagu_visudo_cmd": f"{_visudo_bin()} -cf %s",
+        "dagu_manage_user": False,
+        "dagu_manage_service": False,
+        "dagu_root_owner": local_user,
+        "dagu_root_group": local_group,
+        "dagu_uid": os.getuid(),
+        "dagu_gid": os.getgid(),
+        "stacks_root": str(root_dir / "opt_stacks"),
+        "docker_network": "de-platform",
+    }
+
+    ansible_home = tmp_path / "ansible_home"
+    ansible_tmp = tmp_path / "ansible_tmp"
+    ansible_home.mkdir(exist_ok=True)
+    ansible_tmp.mkdir(exist_ok=True)
+    env = {
+        **os.environ,
+        "ANSIBLE_HOME": str(ansible_home),
+        "ANSIBLE_LOCAL_TEMP": str(ansible_tmp),
+        "ANSIBLE_REMOTE_TEMP": str(ansible_tmp),
+        "ANSIBLE_LOCALHOST_WARNING": "False",
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
+        "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+    }
+    return subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "--diff",
+            "-e",
+            json.dumps(extra_vars),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_ansible_role_check_mode_fresh_install(tmp_path: Path) -> None:
+    res = _run_role_check_mode(tmp_path, precreate_upgrade_files=False)
+    assert res.returncode == 0, f"Fresh --check fehlgeschlagen:\n{res.stdout}\n{res.stderr}"
+    assert "failed=0" in res.stdout
+    assert "unreachable=0" in res.stdout
+
+
+def test_ansible_role_check_mode_upgrade_path(tmp_path: Path) -> None:
+    res = _run_role_check_mode(tmp_path, precreate_upgrade_files=True)
+    assert res.returncode == 0, f"Upgrade --check fehlgeschlagen:\n{res.stdout}\n{res.stderr}"
+    assert "failed=0" in res.stdout
+    assert "unreachable=0" in res.stdout
+    assert "chown failed" not in res.stdout.lower()
