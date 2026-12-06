@@ -28,13 +28,15 @@ include = ["pyproject.toml", "scripts/**/*.py", "tests/**/*.py", "scripts/hooks/
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link"]
+known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link", "local_review"]
 
 [tool.ruff.lint.per-file-ignores]
 # Pytest assertions und Hook-Subprocess-Aufrufe gegen lokale Repo-Skripte
 "tests/**/*.py" = ["S101", "S603", "S607"]
 # Lokaler Git-Hook ruft fest kodierte git/uv-Kommandos ohne Shell auf und parst gestagtes .drawio-XML
 "scripts/hooks/pre-commit" = ["S314", "S603", "S607"]
+# Lokaler Codex-Review-Wrapper ruft fest kodierte git/codex-Kommandos ohne Shell auf
+"scripts/local_review.py" = ["S603", "S607"]
 # CI-Skripte rufen fest kodierte git-Kommandos ohne Shell auf; S310 nur für festen https://-Gemini-Call
 "scripts/ci/*.py" = ["S603", "S607"]
 "scripts/ci/ai_review.py" = ["S310", "S603", "S607"]
@@ -49,11 +51,11 @@ python_version = "3.14"
 strict = true
 warn_unreachable = true
 explicit_package_bases = true
-mypy_path = ["scripts/hooks", "scripts/ci"]
+mypy_path = ["scripts", "scripts/hooks", "scripts/ci"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["scripts/hooks", "scripts/ci"]
+pythonpath = ["scripts", "scripts/hooks", "scripts/ci"]
 addopts = "-ra --strict-markers"
 markers = [
   "pg_integration: Echte PostgreSQL-18-Integrationstests (Schema, Constraints, Rollen, COPY)",

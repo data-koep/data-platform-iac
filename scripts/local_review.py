@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Schlanker lokaler Cross-Model-Review-Wrapper um `codex review` (ADR 0001).
+
+Führt `codex review` nicht-interaktiv lokal gegen das Repo (inkl. `AGENTS.md`) aus
+und speichert das letzte Review-Ergebnis Commit-gebunden in `.git/local-review.json`,
+damit `scripts/ci/pr_link.py` den Evidenz-Block automatisch vorbefüllen kann.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+_CI_DIR = Path(__file__).resolve().parent / "ci"
+if str(_CI_DIR) not in sys.path:
+    sys.path.insert(0, str(_CI_DIR))
+
+import risk_gate as rg  # noqa: E402 -- lokaler Import aus scripts/ci
+
+REVIEW_STATE_FILENAME = "local-review.json"
+MAX_STORED_OUTPUT_CHARS = 20_000
+_NO_FINDINGS_RE = re.compile(
+    r"(?i)\b(?:keine\s+(?:substantiellen\s+)?findings|no\s+(?:bugs|issues|findings)|"
+    r"didn't\s+find\s+any\s+(?:bugs|issues|findings))\b"
+)
+_SEVERITY_TAG_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(blocker|risiko|hinweis|p0|p1|p2)\b")
+_DECORATION_LINE_RE = re.compile(r"^[\s\-=*_`#]+$")
+_NOISE_PREFIXES = (
+    "openai codex",
+    "workdir:",
+    "model:",
+    "provider:",
+    "approval:",
+    "sandbox:",
+    "reasoning ",
+    "session id:",
+    "tokens used",
+    "mcp startup:",
+    "user",
+    "thinking",
+    "exec",
+)
+
+
+def _git_stdout(args: Sequence[str], *, cwd: Path | None = None) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def resolve_git_context(*, cwd: Path | None = None) -> tuple[Path, Path, str, str, bool]:
+    """Ermittelt Repo-Root, Git-Dir, Branch, HEAD-SHA und Clean-Tree-Status."""
+    repo_root = Path(_git_stdout(["rev-parse", "--show-toplevel"], cwd=cwd))
+    raw_git_dir = Path(_git_stdout(["rev-parse", "--git-dir"], cwd=repo_root))
+    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (repo_root / raw_git_dir).resolve()
+    branch = _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root)
+    head_sha = _git_stdout(["rev-parse", "HEAD"], cwd=repo_root)
+    clean_tree = not bool(_git_stdout(["status", "--porcelain"], cwd=repo_root))
+    return repo_root, git_dir, branch, head_sha, clean_tree
+
+
+def build_codex_review_cmd(
+    *,
+    codex_bin: str = "codex",
+    base_ref: str | None = None,
+    commit: str | None = None,
+    uncommitted: bool = False,
+    model: str | None = None,
+) -> list[str]:
+    """Baut das exakte nicht-interaktive `codex review`-Kommando."""
+    cmd = [codex_bin, "review"]
+    if model:
+        cmd.extend(["-c", f"model={json.dumps(model)}"])
+    if uncommitted:
+        cmd.append("--uncommitted")
+    elif commit:
+        cmd.extend(["--commit", commit])
+    else:
+        cmd.extend(["--base", base_ref or "origin/main"])
+    return cmd
+
+
+def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str]:
+    """Prüft Binary-Verfügbarkeit und Codex-Login-Status."""
+    resolved = codex_bin if Path(codex_bin).is_file() else shutil.which(codex_bin)
+    if not resolved:
+        return (
+            False,
+            f"Codex-CLI (`{codex_bin}`) nicht gefunden. "
+            "Bitte installieren oder `--codex-bin` setzen.",
+        )
+    proc = subprocess.run(
+        [resolved, "login", "status"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    detail = (proc.stdout or proc.stderr).strip()
+    if proc.returncode != 0 or "not logged in" in detail.lower():
+        return (
+            False,
+            "Codex-CLI ist nicht eingeloggt. Bitte einmalig `codex login` "
+            "(oder `codex login --device-auth`) im Terminal ausführen.",
+        )
+    return True, detail or "Logged in"
+
+
+def summarize_review_output(output: str, *, max_len: int = 180) -> str:
+    """Extrahiert eine kompakte Ein-Zeilen-Zusammenfassung aus dem Codex-Review-Output."""
+    text = output.strip()
+    if not text:
+        return "Codex-Review abgeschlossen (ohne Textausgabe)"
+
+    if _NO_FINDINGS_RE.search(text):
+        return "0 Blocker/Risiken (keine Findings)"
+
+    counts: dict[str, int] = {}
+    for match in _SEVERITY_TAG_RE.finditer(text):
+        key = match.group(1).upper()
+        counts[key] = counts.get(key, 0) + 1
+
+    first_substantive = ""
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line or _DECORATION_LINE_RE.match(line):
+            continue
+        low = line.lower()
+        if any(low.startswith(pref) for pref in _NOISE_PREFIXES):
+            continue
+        first_substantive = line
+        break
+
+    prefix = ""
+    if counts:
+        ordered = [
+            f"{k}={counts[k]}"
+            for k in ("BLOCKER", "P0", "P1", "RISIKO", "P2", "HINWEIS")
+            if k in counts
+        ]
+        if ordered:
+            prefix = f"Findings ({', '.join(ordered)})"
+
+    if prefix and first_substantive:
+        combined = f"{prefix} – {first_substantive}"
+    else:
+        combined = prefix or first_substantive or "Codex-Review abgeschlossen"
+
+    if len(combined) > max_len:
+        return combined[: max_len - 1].rstrip() + "…"
+    return combined
+
+
+def write_review_state(git_dir: Path, payload: dict[str, Any]) -> Path:
+    """Speichert das lokale Review-Ergebnis untracked unter `<git-dir>/local-review.json`."""
+    state_path = git_dir / REVIEW_STATE_FILENAME
+    state_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return state_path
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Lokales Cross-Model-Review via `codex review` (mit State für `pr_link.py`)."
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--base",
+        default=None,
+        help="Basis-Branch/-Ref für Branch-Review (Standard: origin/main)",
+    )
+    mode_group.add_argument(
+        "--commit",
+        default=None,
+        help="Einzelnen Commit (SHA) gezielt nachprüfen",
+    )
+    mode_group.add_argument(
+        "--uncommitted",
+        action="store_true",
+        help="Aktuelle uncommittete Arbeitskopie prüfen (wird nicht als HEAD-Evidenz gestempelt)",
+    )
+    parser.add_argument("--model", default=None, help="Optionales Codex-Modell (`-c model=...`)")
+    parser.add_argument(
+        "--summary",
+        default=None,
+        help="Optionale manuelle Kurz-Zusammenfassung für `.git/local-review.json`",
+    )
+    parser.add_argument(
+        "--codex-bin",
+        default="codex",
+        help="Pfad/Name des Codex-Binary (Standard: codex)",
+    )
+    args = parser.parse_args(argv)
+
+    ok_auth, auth_msg = check_codex_auth(args.codex_bin)
+    if not ok_auth:
+        sys.stderr.write(f"[local-review] {auth_msg}\n")
+        return 2
+
+    repo_root, git_dir, branch, head_sha, clean_tree = resolve_git_context()
+    base_mode = not args.uncommitted and not args.commit
+    base_ref = args.base or "origin/main"
+
+    if base_mode:
+        changed = rg.git_changed_files(base_ref, cwd=str(repo_root))
+        risk_level, _ = rg.classify_paths(changed)
+        sys.stderr.write(
+            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Risiko: `{risk_level}` "
+            f"({len(changed)} Dateien) | Basis: `{base_ref}` | Auth: {auth_msg}\n"
+        )
+    elif args.commit:
+        sys.stderr.write(
+            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Commit: `{args.commit}` | "
+            f"Auth: {auth_msg}\n"
+        )
+    else:
+        sys.stderr.write(
+            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Modus: `--uncommitted` | "
+            f"Auth: {auth_msg}\n"
+        )
+
+    cmd = build_codex_review_cmd(
+        codex_bin=args.codex_bin,
+        base_ref=base_ref if base_mode else None,
+        commit=args.commit,
+        uncommitted=args.uncommitted,
+        model=args.model,
+    )
+    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        if not proc.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        if not proc.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+
+    if proc.returncode != 0:
+        sys.stderr.write(
+            f"[local-review] `codex review` fehlgeschlagen (Exit {proc.returncode}).\n"
+        )
+        return proc.returncode
+
+    review_text = proc.stdout.strip() or proc.stderr.strip()
+    summary = args.summary.strip() if args.summary else summarize_review_output(review_text)
+
+    if args.uncommitted:
+        sys.stderr.write(
+            "[local-review] Hinweis: `--uncommitted`-Review wird bewusst nicht als "
+            "Commit-Evidenz für `pr_link.py` gespeichert.\n"
+        )
+        return 0
+
+    resolved_commit = (
+        _git_stdout(["rev-parse", f"{args.commit}^{{commit}}"], cwd=repo_root)
+        if args.commit
+        else head_sha
+    )
+    scope = f"base:{base_ref}" if base_mode else f"commit:{resolved_commit[:8]}"
+    payload: dict[str, Any] = {
+        "tool": "codex-cli",
+        "head_sha": head_sha,
+        "branch": branch,
+        "scope": scope,
+        "base_ref": base_ref if base_mode else None,
+        "clean_tree": clean_tree,
+        "model": args.model,
+        "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "summary": summary,
+        "output": review_text[:MAX_STORED_OUTPUT_CHARS],
+    }
+    state_path = write_review_state(git_dir, payload)
+    dirty_hint = (
+        ""
+        if clean_tree
+        else " (WARNUNG: Arbeitskopie war dirty – `pr_link.py` übernimmt nur saubere Reviews)"
+    )
+    sys.stderr.write(
+        f"[local-review] Ergebnis gespeichert in `{state_path}` | Zusammenfassung: {summary}"
+        f"{dirty_hint}\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

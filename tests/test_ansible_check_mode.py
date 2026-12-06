@@ -1,0 +1,182 @@
+"""Deterministische lokale Ansible-`--check`-Mode-Tests (Fresh + Upgrade-Pfad).
+
+Fängt Check-Mode-Regressionsklassen lokal vor dem Push ab (ohne Molecule / Root / VM 103),
+insbesondere:
+- `chown failed` auf bereits existierendem PGDATA-Verzeichnis bei noch nicht angelegtem User
+  (P1-Bug-Klasse aus Issue #3 / `bf16508`).
+- Ungeguardete Handler im `--check`-Mode (Issue #2).
+"""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _ansible_playbook_bin() -> str:
+    venv_bin = Path(sys.executable).resolve().parent / "ansible-playbook"
+    if venv_bin.is_file():
+        return str(venv_bin)
+    found = shutil.which("ansible-playbook")
+    assert found is not None, "ansible-playbook nicht im PATH / .venv gefunden"
+    return found
+
+
+def _make_docker_stub(tmp_path: Path, *, running: bool = False) -> Path:
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker_stub = bin_dir / "docker"
+    state = "true" if running else "false"
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "inspect" ]]; then\n'
+        f'  printf "%s\\n" "{state}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'printf "unexpected docker call in check mode: %s\\n" "$*" >&2\n'
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(docker_stub.stat().st_mode | stat.S_IXUSR)
+    return bin_dir
+
+
+def _run_inkasso_check(
+    tmp_path: Path,
+    *,
+    stacks_root: Path,
+    data_root: Path,
+    docker_running: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    stub_bin = _make_docker_stub(tmp_path, running=docker_running)
+    playbook = tmp_path / "check_inkasso.yml"
+    playbook.write_text(
+        "---\n"
+        "- name: Lokaler Check-Mode-Smoke-Test fuer inkasso-Rolle\n"
+        "  hosts: localhost\n"
+        "  connection: local\n"
+        "  gather_facts: false\n"
+        "  become: false\n"
+        "  roles:\n"
+        "    - role: inkasso\n",
+        encoding="utf-8",
+    )
+    extra_vars = {
+        "stacks_root": str(stacks_root),
+        "data_root": str(data_root),
+        "target_user": getpass.getuser(),
+        "inkasso_stack_src": str(REPO_ROOT / "stacks" / "inkasso"),
+    }
+    env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+        "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+        "ANSIBLE_LOCALHOST_WARNING": "False",
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
+        "INKASSO_ADMIN_PASSWORD": "test_admin_pw_check_mode_1234",
+        "INKASSO_APP_PASSWORD": "test_app_pw_check_mode_1234",
+        "INKASSO_ETL_RO_PASSWORD": "test_ro_pw_check_mode_1234",
+    }
+    return subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "--diff",
+            "-e",
+            json.dumps(extra_vars),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_inkasso_role_check_mode_passes_on_fresh_install(tmp_path: Path) -> None:
+    stacks_root = tmp_path / "fresh_stacks"
+    data_root = tmp_path / "fresh_data"
+
+    res = _run_inkasso_check(tmp_path, stacks_root=stacks_root, data_root=data_root)
+    assert res.returncode == 0, f"Fresh --check fehlgeschlagen:\n{res.stdout}\n{res.stderr}"
+    assert "failed=0" in res.stdout
+    assert "unreachable=0" in res.stdout
+    assert "unexpected docker call" not in res.stderr
+
+
+def test_inkasso_role_check_mode_passes_on_preexisting_pgdata_upgrade_path(
+    tmp_path: Path,
+) -> None:
+    """Reproduziert Upgrade-Pfad: PGDATA + Stack-Dateien existieren bereits, Handler feuert."""
+    stacks_root = tmp_path / "existing_stacks"
+    data_root = tmp_path / "existing_data"
+    pgdata_dir = data_root / "inkasso-pg"
+    stack_dir = stacks_root / "inkasso"
+    pgdata_dir.mkdir(parents=True)
+    stack_dir.mkdir(parents=True)
+    # Vorhandene compose.yml mit anderem Inhalt triggert `notify: Restart inkasso-pg` im Check-Mode
+    (stack_dir / "compose.yml").write_text("# old version\n", encoding="utf-8")
+
+    res = _run_inkasso_check(
+        tmp_path,
+        stacks_root=stacks_root,
+        data_root=data_root,
+        docker_running=True,
+    )
+    assert res.returncode == 0, (
+        f"Upgrade --check gegen vorbestehendes PGDATA fehlgeschlagen:\n{res.stdout}\n{res.stderr}"
+    )
+    assert "failed=0" in res.stdout
+    assert "chown failed" not in res.stdout.lower()
+    assert "unexpected docker call" not in res.stderr
+
+
+def test_check_mode_catches_symbolic_nonexistent_owner_on_existing_dir_negative(
+    tmp_path: Path,
+) -> None:
+    """Negativtest zu `bf16508`: symbolischer Owner auf bestehendem Dir muss scheitern."""
+    existing_dir = tmp_path / "existing_pgdata"
+    existing_dir.mkdir()
+    playbook = tmp_path / "bad_owner_check.yml"
+    playbook.write_text(
+        "---\n"
+        "- name: Negativtest symbolischer nicht-existenter Owner im Check-Mode\n"
+        "  hosts: localhost\n"
+        "  connection: local\n"
+        "  gather_facts: false\n"
+        "  become: false\n"
+        "  tasks:\n"
+        "    - name: PGDATA mit symbolischem Usernamen anlegen\n"
+        "      ansible.builtin.file:\n"
+        f"        path: {existing_dir}\n"
+        "        state: directory\n"
+        "        owner: inkasso_nonexistent_check_user\n"
+        "        group: 70\n"
+        '        mode: "0700"\n',
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "ANSIBLE_LOCALHOST_WARNING": "False",
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
+    }
+    res = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    combined = (res.stdout + "\n" + res.stderr).lower()
+    assert "chown failed" in combined

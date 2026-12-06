@@ -27,8 +27,9 @@ import secret_patterns as sp  # noqa: E402 -- lokaler Hook-Import aus scripts/ho
 
 _SSH_PATH_RE = re.compile(r"(?:^|/)\.ssh(?:/|$)", re.IGNORECASE)
 _GH_CONFIG_PATH_RE = re.compile(r"(?:^|/)\.config/gh(?:/|$)", re.IGNORECASE)
+_CODEX_CONFIG_PATH_RE = re.compile(r"(?:^|/)\.codex(?:/|$)", re.IGNORECASE)
 _INLINE_PATH_CANDIDATE_RE = re.compile(
-    r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|\.config/gh/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
+    r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|\.config/gh/[A-Za-z0-9_.-]+|\.codex/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
 )
 _EXTRA_PLACEHOLDER_HINTS = (
     "test_",
@@ -145,6 +146,8 @@ def _sensitive_path_reason(path_str: str) -> str | None:
         return f"Sensibler Zugriff auf SSH-Verzeichnis (`{norm}`)"
     if _GH_CONFIG_PATH_RE.search(norm):
         return f"Sensibler Zugriff auf GitHub-CLI-Konfiguration (`{norm}`)"
+    if _CODEX_CONFIG_PATH_RE.search(norm):
+        return f"Sensibler Zugriff auf Codex-CLI-Konfiguration (`{norm}`)"
     if sp.is_sensitive_keyfile(norm):
         return f"Sensibler Zugriff auf Schlüssel-/Credential-Datei (`{norm}`)"
     return None

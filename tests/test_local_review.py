@@ -1,0 +1,215 @@
+"""Tests für den lokalen `codex review`-Wrapper und die `pr_link.py`-Evidenz-Übernahme."""
+
+from __future__ import annotations
+
+import json
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import local_review as lr
+import pr_link as pl
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def _make_stub_codex(
+    tmp_path: Path,
+    *,
+    logged_in: bool = True,
+    review_stdout: str = "Keine Findings im Diff.",
+    review_stderr: str = "",
+    review_exit: int = 0,
+) -> tuple[Path, Path]:
+    log_file = tmp_path / "codex_calls.log"
+    stub = tmp_path / "codex-stub"
+    login_rc = 0 if logged_in else 1
+    login_out = "Logged in using ChatGPT" if logged_in else "Not logged in"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{log_file}"\n'
+        'if [[ "$1" == "login" && "$2" == "status" ]]; then\n'
+        f'  printf "%s\\n" "{login_out}"\n'
+        f"  exit {login_rc}\n"
+        "fi\n"
+        f'printf "%s\\n" {json.dumps(review_stdout)}\n'
+        + (f'printf "%s\\n" {json.dumps(review_stderr)} >&2\n' if review_stderr else "")
+        + f"exit {review_exit}\n",
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    return stub, log_file
+
+
+@pytest.fixture
+def feature_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "readme.md").write_text("# Base\n", encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.invalid")
+    _git(repo, "config", "user.name", "CI Test")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "remote", "add", "origin", "git@github.com:data-koep/data-platform-iac.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-qb", "feat/codex-local-review")
+    (repo / "docs" / "notes.md").write_text("Lokales Review getestet.\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add notes")
+    return repo
+
+
+def test_build_codex_review_cmd_modes() -> None:
+    assert lr.build_codex_review_cmd() == ["codex", "review", "--base", "origin/main"]
+    assert lr.build_codex_review_cmd(base_ref="main", model="gpt-5.4") == [
+        "codex",
+        "review",
+        "-c",
+        'model="gpt-5.4"',
+        "--base",
+        "main",
+    ]
+    assert lr.build_codex_review_cmd(commit="abc1234") == [
+        "codex",
+        "review",
+        "--commit",
+        "abc1234",
+    ]
+    assert lr.build_codex_review_cmd(uncommitted=True) == ["codex", "review", "--uncommitted"]
+
+
+def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
+    assert "keine Findings" in lr.summarize_review_output("Nach Prüfung: keine Findings.")
+    assert "keine Findings" in lr.summarize_review_output("I didn't find any issues.")
+
+    findings = (
+        "OpenAI Codex v0.114.0\n"
+        "workdir: /repo\n"
+        "---\n"
+        "- **Blocker:** ansible/roles/inkasso/tasks/main.yml:45 chown schlägt fehl\n"
+        "- **Risiko:** scripts/local_review.py:120 fehlender Dirty-Check\n"
+    )
+    summary = lr.summarize_review_output(findings)
+    assert "BLOCKER=1" in summary
+    assert "RISIKO=1" in summary
+    assert "chown schlägt fehl" in summary
+
+
+def test_local_review_rejects_when_codex_not_logged_in_negative(
+    tmp_path: Path,
+    feature_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stub, _ = _make_stub_codex(tmp_path, logged_in=False)
+    monkeypatch.chdir(feature_repo)
+
+    rc = lr.main(["--codex-bin", str(stub)])
+    assert rc == 2
+    assert "codex login" in capsys.readouterr().err
+    assert not (feature_repo / ".git" / lr.REVIEW_STATE_FILENAME).exists()
+
+
+def test_local_review_and_pr_link_end_to_end_and_stale_guards(
+    tmp_path: Path,
+    feature_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stub, log_file = _make_stub_codex(
+        tmp_path,
+        logged_in=True,
+        review_stdout="Alles geprüft – keine Findings im Diff.",
+    )
+    monkeypatch.chdir(feature_repo)
+    head_sha = _git(feature_repo, "rev-parse", "HEAD")
+
+    # 1. Sauberer --base-Lauf schreibt .git/local-review.json und pr_link übernimmt es automatisch
+    rc = lr.main(["--codex-bin", str(stub)])
+    assert rc == 0
+    capsys.readouterr()
+
+    state_file = feature_repo / ".git" / lr.REVIEW_STATE_FILENAME
+    assert state_file.is_file()
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["head_sha"] == head_sha
+    assert state["clean_tree"] is True
+    assert state["scope"] == "base:origin/main"
+    assert "review --base origin/main" in log_file.read_text(encoding="utf-8")
+
+    rc_pr = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+            "--print-body",
+        ]
+    )
+    assert rc_pr == 0
+    body = capsys.readouterr().out
+    assert f"Codex CLI lokal (`{head_sha[:8]}`, `base:origin/main`)" in body
+    assert "keine Findings" in body
+
+    # 2. Negativtest: Neuer Commit macht gespeichertes Review stale -> pr_link darf es NICHT nutzen
+    (feature_repo / "docs" / "notes.md").write_text("Nachtrag.\n", encoding="utf-8")
+    _git(feature_repo, "add", ".")
+    _git(feature_repo, "commit", "-qm", "second commit")
+    rc_stale = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+            "--print-body",
+        ]
+    )
+    assert rc_stale == 0
+    stale_cap = capsys.readouterr()
+    assert "Codex CLI lokal" not in stale_cap.out
+    assert "nicht automatisch übernommen" in stale_cap.err
+
+    # 3. Negativtest: --commit-Scope reicht nicht als Voll-Branch-Evidenz für pr_link
+    rc_commit = lr.main(["--codex-bin", str(stub), "--commit", "HEAD"])
+    assert rc_commit == 0
+    capsys.readouterr()
+    rc_after_commit = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+            "--print-body",
+        ]
+    )
+    assert rc_after_commit == 0
+    commit_cap = capsys.readouterr()
+    assert "Codex CLI lokal" not in commit_cap.out
+    assert "Scope `commit:" in commit_cap.err
+
+    # 4. Negativtest: Dirty Working Tree verhindert Auto-Übernahme in pr_link
+    (feature_repo / "docs" / "dirty.md").write_text("untracked\n", encoding="utf-8")
+    rc_dirty = lr.main(["--codex-bin", str(stub)])
+    assert rc_dirty == 0
+    dirty_err = capsys.readouterr().err
+    assert "dirty" in dirty_err.lower()
+
+    evidence, warning = pl.load_local_review_evidence(
+        feature_repo / ".git",
+        head_sha=_git(feature_repo, "rev-parse", "HEAD"),
+        base_branch="main",
+    )
+    assert evidence is None
+    assert warning is not None and "dirty" in warning.lower()
