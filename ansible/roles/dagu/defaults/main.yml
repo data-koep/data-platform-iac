@@ -48,12 +48,14 @@ dagu_auth_password_file: "{{ dagu_config_dir }}/auth.password"
 dagu_tailscale_bin_path: /usr/bin/tailscale
 dagu_tailscale_serve_enabled: true
 dagu_tailscale_serve_https_port: 443
-dagu_tailscale_serve_target: >-
-  http://{{
+dagu_tailscale_serve_state_file: "{{ dagu_config_dir }}/tailscale-serve.target"
+dagu_tailscale_backend_addr: >-
+  {{
     ('[' ~ (dagu_bind_host | string | trim) ~ ']')
     if (':' in (dagu_bind_host | string | trim))
     else (dagu_bind_host | string | trim)
   }}:{{ dagu_bind_port }}
+dagu_tailscale_serve_target: "http://{{ dagu_tailscale_backend_addr }}"
 
 # Inkasso-Wrapper-Parameter
 dagu_inkasso_stack_dir: "{{ stacks_root | default('/opt/stacks') }}/inkasso"

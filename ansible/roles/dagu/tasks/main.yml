@@ -465,24 +465,42 @@
       - --json
   register: dagu_tailscale_serve_status
   changed_when: false
-  failed_when: false
   check_mode: false
   when:
     - dagu_tailscale_serve_enabled | bool
     - dagu_tailscale_https_ready | default(false) | bool
 
-- name: Tailscale-Serve-Konvergenz pruefen (strikt Tailnet-only, kein Funnel)
+- name: Pruefen ob gespeicherter Tailscale-Serve-Zielmarker existiert
+  ansible.builtin.stat:
+    path: "{{ dagu_tailscale_serve_state_file }}"
+  register: dagu_tailscale_serve_state_stat
+  check_mode: false
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_https_ready | default(false) | bool
+
+- name: Zuvor verwaltetes Tailscale-Serve-Ziel einlesen
+  ansible.builtin.slurp:
+    path: "{{ dagu_tailscale_serve_state_file }}"
+  register: dagu_tailscale_serve_state_slurp
+  check_mode: false
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_https_ready | default(false) | bool
+    - dagu_tailscale_serve_state_stat.stat.exists | default(false)
+
+- name: Tailscale-Serve-Konvergenz pruefen (strikt Tailnet-only, JSON null -> {})
   ansible.builtin.set_fact:
     dagu_tailscale_serve_hostport: "{{ dagu_tailscale_dns_name }}:{{ dagu_tailscale_serve_https_port }}"
     dagu_tailscale_serve_json: >-
-      {{
-        (dagu_tailscale_serve_status.stdout | from_json)
-        if (
-          (dagu_tailscale_serve_status.rc | default(1)) == 0
-          and (dagu_tailscale_serve_status.stdout | default('', true) | trim | length) > 0
-        )
-        else {}
-      }}
+      {%- set raw = dagu_tailscale_serve_status.stdout | default('', true) | trim -%}
+      {%- set parsed = (raw | from_json) if (raw | length > 0) else {} -%}
+      {{ parsed if (parsed is mapping) else {} }}
+    dagu_tailscale_prev_managed_target: >-
+      {%- set has_prev = dagu_tailscale_serve_state_stat.stat.exists | default(false) -%}
+      {%- set raw_prev = (dagu_tailscale_serve_state_slurp.content | b64decode) if has_prev else '' -%}
+      {%- set vals = raw_prev.splitlines() | map('trim') | reject('equalto', '') | reject('match', '^#') | list -%}
+      {{ (vals[0] | regex_replace('/+$', '')) if (vals | length > 0) else '' }}
   when:
     - dagu_tailscale_serve_enabled | bool
     - dagu_tailscale_https_ready | default(false) | bool
@@ -498,26 +516,41 @@
       }}
     dagu_tailscale_foreign_funnel_endpoints: >-
       {%- set target = dagu_tailscale_serve_target | string | trim | regex_replace('/+$', '') -%}
+      {%- set backend = dagu_tailscale_backend_addr | string | trim -%}
       {%- set hits = [] -%}
       {%- set allow_funnel = dagu_tailscale_serve_json.get('AllowFunnel', {}) or {} -%}
       {%- set web_map = dagu_tailscale_serve_json.get('Web', {}) or {} -%}
+      {%- set tcp_map = dagu_tailscale_serve_json.get('TCP', {}) or {} -%}
       {%- for hp, enabled in allow_funnel.items() -%}
-        {%- if enabled and hp != dagu_tailscale_serve_hostport -%}
-          {%- set handlers = (web_map.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
-          {%- for _mount, cfg in handlers.items() -%}
-            {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-            {%- if proxy == target -%}
-              {%- set _ = hits.append(hp) -%}
-            {%- endif -%}
-          {%- endfor -%}
+        {%- if enabled -%}
+          {%- set hp_port = hp.rsplit(':', 1)[-1] -%}
+          {%- set tcp_fwd = ((tcp_map.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim) -%}
+          {%- if tcp_fwd == backend -%}
+            {%- set _ = hits.append('tcp:' ~ hp) -%}
+          {%- endif -%}
+          {%- if hp != dagu_tailscale_serve_hostport -%}
+            {%- set handlers = (web_map.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
+            {%- for _mount, cfg in handlers.items() -%}
+              {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
+              {%- if proxy == target -%}
+                {%- set _ = hits.append(hp) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
         {%- endif -%}
       {%- endfor -%}
       {%- set fg_map = dagu_tailscale_serve_json.get('Foreground', {}) or {} -%}
       {%- for _sid, fg_cfg in fg_map.items() -%}
         {%- set fg_allow = (fg_cfg or {}).get('AllowFunnel', {}) or {} -%}
         {%- set fg_web = (fg_cfg or {}).get('Web', {}) or {} -%}
+        {%- set fg_tcp = (fg_cfg or {}).get('TCP', {}) or {} -%}
         {%- for hp, enabled in fg_allow.items() -%}
           {%- if enabled -%}
+            {%- set hp_port = hp.rsplit(':', 1)[-1] -%}
+            {%- set tcp_fwd = ((fg_tcp.get(hp_port, {}) or {}).get('TCPForward', '') | string | trim) -%}
+            {%- if tcp_fwd == backend -%}
+              {%- set _ = hits.append('foreground:tcp:' ~ hp) -%}
+            {%- endif -%}
             {%- set handlers = (fg_web.get(hp, {}) or {}).get('Handlers', {}) or {} -%}
             {%- for _mount, cfg in handlers.items() -%}
               {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
@@ -531,19 +564,27 @@
       {{ hits | unique | sort }}
     dagu_tailscale_conflicting_routes: >-
       {%- set target = dagu_tailscale_serve_target | string | trim | regex_replace('/+$', '') -%}
+      {%- set prev = dagu_tailscale_prev_managed_target | default('', true) | string | trim -%}
+      {%- set allowed_targets = ([target, prev] | reject('equalto', '') | list) -%}
       {%- set conflicts = [] -%}
       {%- set bg_web = dagu_tailscale_serve_json.get('Web', {}) or {} -%}
       {%- set bg_ep = bg_web.get(dagu_tailscale_serve_hostport, {}) or {} -%}
       {%- set bg_handlers = bg_ep.get('Handlers', {}) or {} -%}
       {%- set bg_allow = dagu_tailscale_serve_json.get('AllowFunnel', {}) or {} -%}
       {%- set bg_funnel = (bg_allow.get(dagu_tailscale_serve_hostport, false) | bool) -%}
+      {%- set bg_tcp = (dagu_tailscale_serve_json.get('TCP', {}) or {}).get(dagu_tailscale_serve_https_port | string, {}) or {} -%}
+      {%- if (bg_tcp.get('TCPForward', '') | string | trim | length) > 0 -%}
+        {%- set _ = conflicts.append(
+          dagu_tailscale_serve_hostport ~ ' tcp -> ' ~ (bg_tcp.get('TCPForward', '') | string | trim)
+        ) -%}
+      {%- endif -%}
       {%- for mount, cfg in bg_handlers.items() -%}
         {%- set proxy = (cfg.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-        {%- if mount == '/' and proxy != target -%}
+        {%- if mount == '/' and (proxy not in allowed_targets) -%}
           {%- set _ = conflicts.append(
             dagu_tailscale_serve_hostport ~ ' / -> ' ~ (proxy or 'non-proxy')
           ) -%}
-        {%- elif bg_funnel and mount != '/' and proxy != target -%}
+        {%- elif bg_funnel and mount != '/' and (proxy not in allowed_targets) -%}
           {%- set _ = conflicts.append(
             dagu_tailscale_serve_hostport ~ ' ' ~ mount ~ ' (Funnel aktiv)'
           ) -%}
@@ -557,7 +598,7 @@
         {%- if '/' in fg_handlers -%}
           {%- set fg_root = fg_handlers['/'] or {} -%}
           {%- set proxy = (fg_root.get('Proxy', '') | string | trim | regex_replace('/+$', '')) -%}
-          {%- if proxy != target -%}
+          {%- if proxy not in allowed_targets -%}
             {%- set _ = conflicts.append(
               'foreground:' ~ dagu_tailscale_serve_hostport ~ ' / -> ' ~ (proxy or 'non-proxy')
             ) -%}
@@ -660,14 +701,9 @@
 - name: Tailscale-Serve-Postcondition auswerten
   ansible.builtin.set_fact:
     dagu_tailscale_serve_post_json: >-
-      {{
-        (dagu_tailscale_serve_post.stdout | from_json)
-        if (
-          (dagu_tailscale_serve_post.rc | default(1)) == 0
-          and (dagu_tailscale_serve_post.stdout | default('', true) | trim | length) > 0
-        )
-        else {}
-      }}
+      {%- set raw = dagu_tailscale_serve_post.stdout | default('', true) | trim -%}
+      {%- set parsed = (raw | from_json) if (raw | length > 0) else {} -%}
+      {{ parsed if (parsed is mapping) else {} }}
   when:
     - not ansible_check_mode
     - dagu_tailscale_serve_apply is changed
@@ -676,18 +712,19 @@
   ansible.builtin.assert:
     that:
       - >-
-        dagu_tailscale_serve_post_json.get('TCP', {})
+        (dagu_tailscale_serve_post_json.get('TCP', {}) or {})
         .get(dagu_tailscale_serve_https_port | string, {})
         .get('HTTPS', false) | bool
       - >-
-        dagu_tailscale_serve_post_json.get('Web', {})
-        .get(dagu_tailscale_serve_hostport, {})
-        .get('Handlers', {})
-        .get('/', {})
-        .get('Proxy', '') == dagu_tailscale_serve_target
+        (
+          ((dagu_tailscale_serve_post_json.get('Web', {}) or {})
+          .get(dagu_tailscale_serve_hostport, {}) or {})
+          .get('Handlers', {}) or {}
+        ).get('/', {}).get('Proxy', '') | string | trim | regex_replace('/+$', '')
+        == (dagu_tailscale_serve_target | string | trim | regex_replace('/+$', ''))
       - >-
         not (
-          dagu_tailscale_serve_post_json.get('AllowFunnel', {})
+          (dagu_tailscale_serve_post_json.get('AllowFunnel', {}) or {})
           .get(dagu_tailscale_serve_hostport, false) | bool
         )
     fail_msg: >-
@@ -697,3 +734,18 @@
   when:
     - not ansible_check_mode
     - dagu_tailscale_serve_apply is changed
+
+- name: Verwaltetes Tailscale-Serve-Ziel fuer sichere Port-Migration speichern
+  ansible.builtin.copy:
+    content: |
+      # MANAGED BY ANSIBLE
+      {{ dagu_tailscale_serve_target_norm }}
+    dest: "{{ dagu_tailscale_serve_state_file }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0640"
+  when:
+    - dagu_tailscale_serve_enabled | bool
+    - dagu_tailscale_https_ready | default(false) | bool
+    - (dagu_tailscale_serve_configured | default(false) | bool)
+      or (dagu_tailscale_serve_apply is changed)

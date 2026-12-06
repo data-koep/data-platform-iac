@@ -8,6 +8,7 @@ if [[ $# -ne 0 ]]; then
 fi
 
 export DOCKER_CONFIG="{{ dagu_docker_config_dir }}"
+cd "{{ dagu_inkasso_stack_dir }}"
 
 exec docker run --rm \
   --user 1000:1000 \

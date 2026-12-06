@@ -963,6 +963,11 @@ def check_wrapper_script_policy(script_text: str, script_name: str) -> list[str]
     if "--cap-drop ALL" not in script_text and "--cap-drop=ALL" not in script_text:
         errors.append(f"{script_name}: Container-Haertungsflag `--cap-drop ALL` fehlt")
 
+    if not re.search(r'(?m)^cd\s+"[^"]+"\s*$', script_text):
+        errors.append(
+            f"{script_name}: Explizites `cd` in vertrauenswuerdiges Stack-Verzeichnis fehlt"
+        )
+
     normalized = " ".join(script_text.replace("\\\n", " ").split())
     if "tick" in script_name:
         if "flock" not in script_text:
@@ -971,6 +976,15 @@ def check_wrapper_script_policy(script_text: str, script_name: str) -> list[str]
             errors.append(f"{script_name}: Strikte Stichtag-Formatpruefung fehlt")
         if "inkasso-sim" not in normalized or not re.search(r"\btick\s+--stichtag\b", normalized):
             errors.append(f"{script_name}: `inkasso-sim tick --stichtag` Aufruf fehlt")
+        if "--project-directory" not in normalized:
+            errors.append(
+                f"{script_name}: `docker compose --project-directory` fehlt (CWD-Isolation)"
+            )
+        if "--env-file /dev/null" not in normalized:
+            errors.append(
+                f"{script_name}: `docker compose --env-file /dev/null` fehlt "
+                "(verhindert implizites Laden von Caller-.env)"
+            )
 
     if "dq" in script_name and (
         "dq_check.py" not in normalized or not re.search(r"dq_check\.py\s+--db\b", normalized)
@@ -1316,6 +1330,7 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         "set -euo pipefail\n"
         'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
         'export DOCKER_CONFIG="/etc/dagu/docker-config"\n'
+        'cd "/opt/stacks/inkasso"\n'
         'LOCK_FILE="/var/lib/inkasso-locks/inkasso-run-tick.lock"\n'
         'exec 9>"${LOCK_FILE}"\n'
         "flock -n 9 || exit 3\n"
@@ -1323,7 +1338,8 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
         "homelab-inkasso-sim:0.1.0 -c 'pass')\n"
         '[[ "${stichtag}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1\n'
-        "docker compose -f /opt/stacks/inkasso/compose.yml --profile sim run --rm --no-deps "
+        "docker compose --project-directory /opt/stacks/inkasso --env-file /dev/null "
+        "-f /opt/stacks/inkasso/compose.yml --profile sim run --rm --no-deps "
         'inkasso-sim tick --stichtag "${stichtag}"\n'
     )
     good_dq = (
@@ -1332,6 +1348,7 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         "set -euo pipefail\n"
         'if [[ $# -ne 0 ]]; then echo "no args" >&2; exit 2; fi\n'
         'export DOCKER_CONFIG="/etc/dagu/docker-config"\n'
+        'cd "/opt/stacks/inkasso"\n'
         "exec docker run --rm --user 1000:1000 --read-only --cap-drop ALL "
         "--security-opt no-new-privileges:true --env-file /opt/stacks/inkasso/.env.ro "
         "homelab-inkasso-sim:0.1.0 /app/dq_check.py --db --host inkasso-pg --port 5432\n"
@@ -1345,6 +1362,9 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
         (good_tick.replace("# MANAGED BY ANSIBLE\n", ""), "inkasso-run-tick"),
         (good_tick.replace("set -euo pipefail\n", ""), "inkasso-run-tick"),
         (good_tick.replace("if [[ $# -ne 0 ]]", "if false"), "inkasso-run-tick"),
+        (good_tick.replace('cd "/opt/stacks/inkasso"\n', ""), "inkasso-run-tick"),
+        (good_tick.replace("--env-file /dev/null ", ""), "inkasso-run-tick"),
+        (good_tick.replace("--project-directory /opt/stacks/inkasso ", ""), "inkasso-run-tick"),
         (
             good_tick.replace(
                 "/etc/dagu/docker-config",
@@ -1505,6 +1525,64 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
         errors = check_wrapper_script_policy(rendered, script_name)
         assert not errors, f"Wrapper-Policy-Verstoesse ({tpl_name}):\n" + "\n".join(errors)
         validate_shell_script_syntax_and_lint(rendered, tmp_path / script_name)
+
+    # Laufzeit-Isolationstest: Wrapper aus Caller-CWD mit vergifteter `.env` starten
+    stack_dir = tmp_path / "trusted_stack"
+    stack_dir.mkdir()
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    caller_cwd = tmp_path / "dagu_writable_cwd"
+    caller_cwd.mkdir()
+    (caller_cwd / ".env").write_text("POISONED_VAR=attacker\n", encoding="utf-8")
+
+    docker_log = tmp_path / "docker_calls.log"
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    docker_stub = stub_bin / "docker"
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "PWD=%s ARGS=%s\\n" "$PWD" "$*" >> "{docker_log}"\n'
+        'if [[ "$1" == "run" ]]; then\n'
+        '  echo "2026-01-02"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    tick_rendered = _render_role_template(
+        DAGU_ROLE_DIR,
+        "inkasso-run-tick.sh.j2",
+        extra_vars={
+            "dagu_inkasso_stack_dir": str(stack_dir),
+            "dagu_tick_lock_file": str(lock_dir / "tick.lock"),
+            "dagu_docker_config_dir": str(tmp_path / "docker_cfg"),
+        },
+    )
+    tick_script = tmp_path / "run-tick-live"
+    tick_script.write_text(tick_rendered, encoding="utf-8")
+    tick_script.chmod(0o755)
+
+    run_res = subprocess.run(
+        [str(tick_script)],
+        cwd=caller_cwd,
+        env={**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    calls = [
+        line
+        for line in docker_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("PWD=")
+    ]
+    assert len(calls) == 2
+    assert calls[0].startswith(f"PWD={stack_dir} ARGS=run ")
+    assert calls[1].startswith(f"PWD={stack_dir} ARGS=compose ")
+    assert f"--project-directory {stack_dir}" in calls[1]
+    assert "--env-file /dev/null" in calls[1]
 
 
 def _run_role_check_mode(
@@ -2142,4 +2220,173 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert ipv6_check.returncode == 0, ipv6_check.stdout + ipv6_check.stderr
     assert "changed=0" in ipv6_check.stdout, (
         f"IPv6-Loopback-Serve konvergierte nicht auf changed=0:\n{ipv6_check.stdout}"
+    )
+
+    # 10. Frisches Serve (`null` JSON) -> ok + changed; Status-Fehler -> fail-closed
+    ts_null = tmp_path / "tailscale_null"
+    ts_null.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo "null"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_null.chmod(0o755)
+    null_check = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "--diff",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_null),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert null_check.returncode == 0, null_check.stdout + null_check.stderr
+    assert "Tailscale HTTPS-Serve (--https=443 -> http://127.0.0.1:8080)" in null_check.stdout
+
+    ts_status_err = tmp_path / "tailscale_serve_status_err"
+    ts_status_err.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    ts_status_err.chmod(0o755)
+    err_check = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_status_err),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert err_check.returncode != 0, "`tailscale serve status --json` Fehler muss fail-closed sein"
+
+    # 11. TLS-terminierter TCP-Funnel auf Dagu-Loopback (127.0.0.1:8080) muss abbrechen
+    ts_tcp_funnel = tmp_path / "tailscale_tcp_funnel"
+    ts_tcp_funnel.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true},"8443":{"TCPForward":"127.0.0.1:8080",'
+        '"TerminateTLS":"de-platform.ts.net"}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:8443":true}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_tcp_funnel.chmod(0o755)
+    tcp_funnel_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(
+                {
+                    **base_extra,
+                    "dagu_tailscale_serve_enabled": True,
+                    "dagu_tailscale_bin_path": str(ts_tcp_funnel),
+                }
+            ),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tcp_funnel_res.returncode != 0, "TCP-Funnel auf Dagu-Listener haette abbrechen muessen"
+
+    # 12. Port-Migration (8080 -> 8081) einer zuvor verwalteten Serve-Route gelingt ohne Konflikt
+    (config_dir / "tailscale-serve.target").write_text(
+        "# MANAGED BY ANSIBLE\nhttp://127.0.0.1:8080\n", encoding="utf-8"
+    )
+    mig_flag = tmp_path / "mig_applied"
+    mig_log = tmp_path / "mig_calls.log"
+    ts_mig = tmp_path / "tailscale_mig"
+    ts_mig.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."},'
+        '"CertDomains":["de-platform.ts.net"]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        f'  if [[ -f "{mig_flag}" ]]; then\n'
+        '    echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}\'\n'
+        "  else\n"
+        '    echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}\'\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{mig_log}"\n'
+        f'touch "{mig_flag}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_mig.chmod(0o755)
+    mig_extra = {
+        **base_extra,
+        "dagu_bind_port": 8081,
+        "dagu_tailscale_serve_enabled": True,
+        "dagu_tailscale_bin_path": str(ts_mig),
+    }
+    mig_apply = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(mig_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mig_apply.returncode == 0, mig_apply.stdout + mig_apply.stderr
+    assert mig_log.read_text(encoding="utf-8").splitlines() == [
+        "serve --bg --https=443 http://127.0.0.1:8081"
+    ]
+    assert "http://127.0.0.1:8081" in (config_dir / "tailscale-serve.target").read_text(
+        encoding="utf-8"
     )

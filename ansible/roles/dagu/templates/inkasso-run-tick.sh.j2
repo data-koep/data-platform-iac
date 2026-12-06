@@ -8,6 +8,7 @@ if [[ $# -ne 0 ]]; then
 fi
 
 export DOCKER_CONFIG="{{ dagu_docker_config_dir }}"
+cd "{{ dagu_inkasso_stack_dir }}"
 
 LOCK_FILE="{{ dagu_tick_lock_file }}"
 exec 9>"${LOCK_FILE}"
@@ -95,6 +96,8 @@ if [[ ! "${stichtag}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
 fi
 
 docker compose \
+  --project-directory "{{ dagu_inkasso_stack_dir }}" \
+  --env-file /dev/null \
   -f "{{ dagu_inkasso_stack_dir }}/compose.yml" \
   --profile sim \
   run --rm --no-deps \
