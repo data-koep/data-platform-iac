@@ -3,6 +3,7 @@ inkasso_stack_src: "{{ playbook_dir }}/../stacks/inkasso"
 inkasso_stack_dir: "{{ stacks_root }}/inkasso"
 inkasso_pgdata_dir: "{{ data_root }}/inkasso-pg"
 inkasso_container_name: inkasso-pg
+inkasso_sim_image: homelab-inkasso-sim:0.1.0
 inkasso_pg_system_user: inkasso-pg
 inkasso_pg_uid: 70
 inkasso_pg_gid: 70
@@ -21,3 +22,7 @@ inkasso_sql_files:
   - 02_inkasso_indexes.sql
   - 03_inkasso_roles.sql
   - 04_post_bulk_finalize.sql
+
+inkasso_sim_files:
+  - Dockerfile
+  - dq_check.py

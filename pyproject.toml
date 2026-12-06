@@ -22,13 +22,27 @@ dev = [
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-include = ["pyproject.toml", "scripts/**/*.py", "tests/**/*.py", "scripts/hooks/pre-commit"]
+include = [
+  "pyproject.toml",
+  "scripts/**/*.py",
+  "stacks/**/*.py",
+  "tests/**/*.py",
+  "scripts/hooks/pre-commit",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link", "local_review"]
+known-first-party = [
+  "secret_patterns",
+  "risk_gate",
+  "ai_review",
+  "pr_link",
+  "local_review",
+  "simulator",
+  "dq_check",
+]
 
 [tool.ruff.lint.per-file-ignores]
 # Pytest assertions und Hook-Subprocess-Aufrufe gegen lokale Repo-Skripte
@@ -40,6 +54,8 @@ known-first-party = ["secret_patterns", "risk_gate", "ai_review", "pr_link", "lo
 # CI-Skripte rufen fest kodierte git-Kommandos ohne Shell auf; S310 nur für festen https://-Gemini-Call
 "scripts/ci/*.py" = ["S603", "S607"]
 "scripts/ci/ai_review.py" = ["S310", "S603", "S607"]
+# Deterministischer RNG (random.Random) für synthetische Inkasso-Simulation (kein Kryptographie-Einsatz)
+"stacks/inkasso/simulator/**/*.py" = ["S311"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -51,11 +67,11 @@ python_version = "3.14"
 strict = true
 warn_unreachable = true
 explicit_package_bases = true
-mypy_path = ["scripts", "scripts/hooks", "scripts/ci"]
+mypy_path = ["scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["scripts", "scripts/hooks", "scripts/ci"]
+pythonpath = ["scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
 addopts = "-ra --strict-markers"
 markers = [
   "pg_integration: Echte PostgreSQL-18-Integrationstests (Schema, Constraints, Rollen, COPY)",
