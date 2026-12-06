@@ -1,0 +1,230 @@
+---
+# ----- 1. Sicherheits-Assertions & System-User -----
+- name: Dagu Bind-Adresse und Port pruefen
+  ansible.builtin.assert:
+    that:
+      - dagu_bind_host | string | trim | length > 0
+      - (dagu_bind_host | string | trim) not in ['0.0.0.0', '::', '[::]']
+      - dagu_bind_port | string is match('^[0-9]+$')
+      - (dagu_bind_port | int) >= 1024
+      - (dagu_bind_port | int) <= 65535
+    fail_msg: >-
+      dagu_bind_host darf nicht leer oder 0.0.0.0/:: sein (ADR 0001) und
+      dagu_bind_port muss eine Ganzzahl im Bereich 1024..65535 sein.
+    quiet: true
+
+- name: Systemgruppe fuer Dagu anlegen
+  ansible.builtin.group:
+    name: "{{ dagu_group }}"
+    gid: "{{ dagu_gid }}"
+    system: true
+    state: present
+  when: dagu_manage_user | bool
+
+- name: Systembenutzer fuer Dagu ohne docker-Gruppe anlegen
+  ansible.builtin.user:
+    name: "{{ dagu_user }}"
+    uid: "{{ dagu_uid }}"
+    group: "{{ dagu_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: "{{ dagu_state_dir }}"
+    password_lock: true
+    state: present
+  when: dagu_manage_user | bool
+
+# ----- 2. Verzeichnisse (numerische UID/GID gegen Check-Mode-chown-Fehler) -----
+- name: Dagu Konfigurations- und DAG-Verzeichnisse anlegen
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_gid }}"
+    mode: "0750"
+  loop:
+    - "{{ dagu_config_dir }}"
+    - "{{ dagu_dags_dir }}"
+
+- name: Dagu State- und Log-Verzeichnisse anlegen
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ dagu_uid }}"
+    group: "{{ dagu_gid }}"
+    mode: "0750"
+  loop:
+    - "{{ dagu_state_dir }}"
+    - "{{ dagu_data_dir }}"
+    - "{{ dagu_suspend_flags_dir }}"
+    - "{{ dagu_artifact_dir }}"
+    - "{{ dagu_event_store_dir }}"
+    - "{{ dagu_log_dir }}"
+    - "{{ dagu_admin_logs_dir }}"
+
+- name: Dagu Cache-Verzeichnis anlegen
+  ansible.builtin.file:
+    path: "{{ dagu_cache_dir }}"
+    state: directory
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0750"
+
+# ----- 3. Gepinnte Dagu-Binary-Installation (idempotent & Check-Mode-sicher) -----
+- name: Pruefen ob Dagu-Binary bereits installiert ist
+  ansible.builtin.stat:
+    path: "{{ dagu_bin_path }}"
+  register: dagu_bin_stat
+  check_mode: false
+
+- name: Installierte Dagu-Version auslesen
+  ansible.builtin.command:
+    argv:
+      - "{{ dagu_bin_path }}"
+      - version
+  register: dagu_installed_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: dagu_bin_stat.stat.exists
+
+- name: Dagu-Installationsbedarf bestimmen
+  ansible.builtin.set_fact:
+    dagu_binary_needs_install: >-
+      {{
+        not (dagu_bin_stat.stat.exists | default(false))
+        or (dagu_installed_version.rc | default(1)) != 0
+        or not (
+          (dagu_installed_version.stdout | default(''))
+          is regex('(^|[^0-9])v?' ~ (dagu_version | regex_escape) ~ '([^0-9]|$)')
+        )
+      }}
+
+- name: Versioniertes Dagu-Extraktionsverzeichnis anlegen
+  ansible.builtin.file:
+    path: "{{ dagu_cache_dir }}/v{{ dagu_version }}"
+    state: directory
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0750"
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
+- name: Dagu-Release-Archiv mit gepinntem SHA256-Digest herunterladen
+  ansible.builtin.get_url:
+    url: "{{ dagu_archive_url }}"
+    dest: "{{ dagu_cache_dir }}/dagu_{{ dagu_version }}_linux_amd64.tar.gz"
+    checksum: "sha256:{{ dagu_archive_sha256 }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0640"
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
+- name: Dagu-Release-Archiv entpacken
+  ansible.builtin.unarchive:
+    src: "{{ dagu_cache_dir }}/dagu_{{ dagu_version }}_linux_amd64.tar.gz"
+    dest: "{{ dagu_cache_dir }}/v{{ dagu_version }}"
+    remote_src: true
+    extra_opts:
+      - --no-same-owner
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
+- name: Dagu-Binary nach Zielpfad installieren
+  ansible.builtin.copy:
+    src: "{{ dagu_cache_dir }}/v{{ dagu_version }}/dagu"
+    dest: "{{ dagu_bin_path }}"
+    remote_src: true
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0755"
+  notify: Restart dagu
+  when:
+    - not ansible_check_mode
+    - dagu_binary_needs_install | bool
+
+# ----- 4. Konfiguration & DAG-Dateien -----
+- name: Dagu-Konfiguration rendern
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ dagu_config_dir }}/config.yaml"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_gid }}"
+    mode: "0640"
+  notify: Restart dagu
+
+- name: Dagu-DAG-Definitionen deployen
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ dagu_dags_dir }}/{{ item | basename }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_gid }}"
+    mode: "0640"
+  loop: >-
+    {{
+      (
+        query('ansible.builtin.fileglob', dagu_dags_src + '/*.yaml')
+        + query('ansible.builtin.fileglob', dagu_dags_src + '/*.yml')
+      ) | unique | sort
+    }}
+
+# ----- 5. Argumentfreie Job-Wrapper & Sudoers-Allowlist -----
+- name: Argumentfreien Inkasso-Tick-Wrapper deployen
+  ansible.builtin.template:
+    src: inkasso-run-tick.sh.j2
+    dest: "{{ dagu_wrapper_dir }}/inkasso-run-tick"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0750"
+
+- name: Argumentfreien Inkasso-DQ-Wrapper deployen
+  ansible.builtin.template:
+    src: inkasso-run-dq.sh.j2
+    dest: "{{ dagu_wrapper_dir }}/inkasso-run-dq"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0750"
+
+- name: Sudoers-Allowlist fuer Dagu-Wrapper deployen und mit visudo pruefen
+  ansible.builtin.template:
+    src: dagu-inkasso.sudoers.j2
+    dest: "{{ dagu_sudoers_path }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0440"
+    validate: "{{ dagu_visudo_cmd | default(omit, true) }}"
+
+# ----- 6. Gehaertete systemd-Unit & Service-Lifecycle -----
+- name: Systemd-Unit fuer Dagu deployen
+  ansible.builtin.template:
+    src: dagu.service.j2
+    dest: "{{ dagu_systemd_unit_path }}"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart dagu
+
+- name: Pruefen ob systemd-Unit fuer Dagu bereits existiert
+  ansible.builtin.stat:
+    path: "{{ dagu_systemd_unit_path }}"
+  register: dagu_unit_stat
+  check_mode: false
+  when: dagu_manage_service | bool
+
+- name: Dienst dagu aktivieren und starten
+  ansible.builtin.systemd_service:
+    name: dagu
+    state: started
+    enabled: true
+    daemon_reload: true
+  when:
+    - dagu_manage_service | bool
+    - not ansible_check_mode or (dagu_unit_stat.stat.exists | default(false))

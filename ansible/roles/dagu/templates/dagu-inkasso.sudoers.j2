@@ -1,0 +1,3 @@
+# MANAGED BY ANSIBLE
+Defaults:{{ dagu_user }} env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+{{ dagu_user }} ALL=(root) NOPASSWD: {{ dagu_wrapper_dir }}/inkasso-run-tick "", {{ dagu_wrapper_dir }}/inkasso-run-dq ""

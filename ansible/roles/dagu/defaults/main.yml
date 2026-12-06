@@ -1,0 +1,47 @@
+---
+# Dagu-Binary (SHA256-gepinnt, dagucloud/dagu Release)
+dagu_version: "2.28.1"
+dagu_archive_url: >-
+  https://github.com/dagucloud/dagu/releases/download/v{{ dagu_version }}/dagu_{{ dagu_version }}_linux_amd64.tar.gz
+dagu_archive_sha256: "f7139a4144a5f5c1691f1490096480fca8abc0cf8b45827ac04ab8935a7365de"
+
+# System-User ohne docker-Gruppe (numerische UID/GID fuer Check-Mode-Sicherheit)
+dagu_user: dagu
+dagu_group: dagu
+dagu_uid: 975
+dagu_gid: 975
+
+# Konfigurierbare Basis-Pfade & Test-Overrides (Produktions-Defaults strikt Systempfade / root)
+dagu_bin_path: /usr/local/bin/dagu
+dagu_cache_dir: /var/cache/dagu
+dagu_config_dir: /etc/dagu
+dagu_dags_dir: "{{ dagu_config_dir }}/dags"
+dagu_state_dir: /var/lib/dagu
+dagu_data_dir: "{{ dagu_state_dir }}/data"
+dagu_suspend_flags_dir: "{{ dagu_state_dir }}/suspend"
+dagu_artifact_dir: "{{ dagu_state_dir }}/artifacts"
+dagu_event_store_dir: "{{ dagu_state_dir }}/events"
+dagu_log_dir: /var/log/dagu
+dagu_admin_logs_dir: "{{ dagu_log_dir }}/admin"
+dagu_systemd_unit_path: /etc/systemd/system/dagu.service
+dagu_sudoers_path: /etc/sudoers.d/dagu-inkasso
+dagu_wrapper_dir: /usr/local/sbin
+dagu_tick_lock_file: /run/lock/inkasso-run-tick.lock
+dagu_dags_src: "{{ playbook_dir }}/../dagu"
+dagu_visudo_cmd: "/usr/sbin/visudo -cf %s"
+dagu_manage_user: true
+dagu_manage_service: true
+dagu_root_owner: root
+dagu_root_group: root
+
+# Bind-Adresse & Zeitzone (kein 0.0.0.0; Remote-Zugriff ausschliesslich ueber Tailscale/SSH-Tunnel)
+dagu_bind_host: "127.0.0.1"
+dagu_bind_port: 8080
+dagu_timezone: "Europe/Berlin"
+
+# Inkasso-Wrapper-Parameter
+dagu_inkasso_stack_dir: "{{ stacks_root | default('/opt/stacks') }}/inkasso"
+dagu_inkasso_sim_image: "homelab-inkasso-sim:0.1.0"
+dagu_docker_network: "{{ docker_network | default('de-platform') }}"
+dagu_inkasso_pg_host: "inkasso-pg"
+dagu_inkasso_pg_port: 5432

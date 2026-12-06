@@ -1,0 +1,26 @@
+# MANAGED BY ANSIBLE - manuelle Aenderungen werden ueberschrieben
+[Unit]
+Description=Dagu Workflow Scheduler & Web UI
+Documentation=https://docs.dagu.sh/
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User={{ dagu_user }}
+Group={{ dagu_group }}
+WorkingDirectory={{ dagu_state_dir }}
+ExecStart={{ dagu_bin_path }} start-all --config {{ dagu_config_dir }}/config.yaml
+Restart=on-failure
+RestartSec=5
+UMask=0027
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true
+ReadWritePaths={{ dagu_state_dir }} {{ dagu_log_dir }}
+# Bewusst false: Linux-Kernel PR_SET_NO_NEW_PRIVS blockiert setuid sudo fuer
+# die argumentfreien Job-Wrapper (sudoers-Allowlist statt docker-Gruppe).
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target
