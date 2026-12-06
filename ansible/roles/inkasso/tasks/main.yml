@@ -217,6 +217,7 @@
         root = pathlib.Path(".")
         h = hashlib.sha256()
         files = [
+            root / "compose.yml",
             root / "Dockerfile",
             root / "dq_check.py",
             *sorted((root / "sql").glob("*.sql")),

@@ -911,9 +911,12 @@ def _process_installment_plans(
         plan = akte.active_plan
         if plan is None:
             continue
-        if day < plan.erste_rate_am or (
-            day != plan.erste_rate_am and day.day != plan.faelligkeitstag_im_monat
-        ):
+        is_first_due = day == plan.erste_rate_am
+        is_recurring_due = (day.year, day.month) > (
+            plan.erste_rate_am.year,
+            plan.erste_rate_am.month,
+        ) and day.day == plan.faelligkeitstag_im_monat
+        if not (is_first_due or is_recurring_due):
             continue
 
         rest = _akte_open_balance(akte)
@@ -939,6 +942,7 @@ def _process_installment_plans(
         if rng.random() < pay_prob:
             plan.verpasste_raten_folge = 0
             buf.mark_plan_dirty(plan)
+            is_final_installment = plan.ratenbetrag_eur >= rest
             pay_amount = min(plan.ratenbetrag_eur, rest)
             weg = "lastschrift" if rng.random() < 0.70 else "ueberweisung"
             settled = _record_payment(
@@ -951,6 +955,7 @@ def _process_installment_plans(
                 verwendungszweck=f"Rate {akte.aktenzeichen}",
                 buf=buf,
                 counters=counters,
+                full_payoff=is_final_installment,
             )
             if settled:
                 closed_ids.append(akte_id)
@@ -2866,7 +2871,7 @@ def run_tick(
                     """
                     UPDATE inkasso.simulator_laeufe
                     SET status = 'completed',
-                        beendet_am = now(),
+                        beendet_am = clock_timestamp(),
                         neue_akten = %s,
                         neue_mahnungen = %s,
                         neue_zahlungen = %s,

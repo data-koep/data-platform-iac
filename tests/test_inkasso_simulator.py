@@ -1464,6 +1464,48 @@ def test_installment_plan_evaluates_erste_rate_am_even_when_day_differs() -> Non
     )
     assert counters.neue_zahlungen == 1 or plan.verpasste_raten_folge == 1
 
+    # Kein zweiter Einzug im selben Monat wie erste_rate_am (z. B. 2024-02-05 + Tag 20)
+    plan_feb = ZahlungsplanState(
+        zahlungsplan_id=2,
+        akte_id=1,
+        vereinbart_am=date(2024, 1, 20),
+        gesamtbetrag_eur=D("100.00"),
+        raten_anzahl=2,
+        ratenbetrag_eur=D("100.00"),
+        faelligkeitstag_im_monat=20,
+        erste_rate_am=date(2024, 2, 5),
+    )
+    akte.active_plan = plan_feb
+    akte.forderungen[0].ledger = ForderungLedger(forderung_id=1, ursprungsbetrag_eur=D("100.00"))
+    akte.last_interest_event_date = None
+    buf2 = ChangeBuffer()
+    counters2 = RunCounters()
+    closed2: list[int] = []
+    # Am 20.02. (selber Monat wie erste_rate_am 05.02.) darf kein zweiter Versuch laufen
+    _process_installment_plans(
+        state,
+        date(2024, 2, 20),
+        make_day_rng(1, "mini", date(2024, 2, 20)),
+        buf2,
+        counters2,
+        closed2,
+    )
+    assert counters2.neue_zahlungen == 0
+    assert plan_feb.verpasste_raten_folge == 0
+
+    # Schlussrate am 05.02. beruecksichtigt aufgelaufene Zinsen und schliesst den Plan ab
+    _process_installment_plans(
+        state,
+        date(2024, 2, 5),
+        make_day_rng(1, "mini", date(2024, 2, 5)),
+        buf2,
+        counters2,
+        closed2,
+    )
+    assert akte.forderungen[0].ledger.verzugszinsen_eur > ZERO
+    assert akte.forderungen[0].ledger.restbetrag_eur == ZERO
+    assert plan_feb.status == "erfuellt"
+
 
 @pytest.mark.pg_integration
 def test_interrupted_running_tick_recovers_without_reset_and_preserves_history(
