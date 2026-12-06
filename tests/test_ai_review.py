@@ -17,6 +17,37 @@ import ai_review as ar
 import pr_link as pl
 import risk_gate as rg
 
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+    return result.stdout
+
+
+@pytest.fixture
+def review_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "ansible" / "roles" / "demo").mkdir(parents=True)
+    (repo / "docs").mkdir()
+    (repo / "ansible" / "tasks.yml").write_text("---\n", encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.invalid")
+    _git(repo, "config", "user.name", "CI Test")
+    _git(repo, "config", "diff.relative", "true")
+    _git(repo, "config", "core.quotePath", "true")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "remote", "add", "origin", "https://github.com/example/review-test.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-qb", "feature")
+    (repo / "ansible" / "roles" / "demo" / "überblick.yml").write_text(
+        "demo_flag: true\n", encoding="utf-8"
+    )
+    (repo / "docs" / "notes.md").write_text("Review notes\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add Ansible and docs fixtures")
+    return repo
+
+
 # ---------------- risk_gate: Commit-gebundener AI-Review-Kommentar ---------------- #
 
 
@@ -175,20 +206,42 @@ def test_ai_review_generates_commit_bound_comment_with_mocked_gemini(
     assert "verified:high" in body
 
 
-def test_ai_review_truncated_diff_skips_llm_fail_closed_and_is_rejected_by_risk_gate_negative(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "diff_chars, should_abort", [(179_999, False), (180_000, False), (180_001, True)]
+)
+def test_ai_review_cli_honors_diff_limit(
+    review_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
+    diff_chars: int,
+    should_abort: bool,
 ) -> None:
-    out_file = tmp_path / "partial_comment.md"
-    head_sha = "bf165088520643726319f8832eccf96bff9d059a"
+    large_file = review_repo / "scripts" / "ci" / "large_fixture.py"
+    large_file.parent.mkdir(parents=True)
+    fixture_path = large_file.relative_to(review_repo).as_posix()
+    _git(review_repo, "config", "core.abbrev", "12")
+    large_file.write_text("#\n", encoding="utf-8")
+    _git(review_repo, "add", fixture_path)
+    diff_args = ["-c", "core.quotepath=false", "diff", "--unified=3"]
+    initial_diff = _git(review_repo, *diff_args, "--cached", "main")
+    large_file.write_text("#" + "x" * (diff_chars - len(initial_diff)) + "\n", encoding="utf-8")
+    _git(review_repo, "add", fixture_path)
+    _git(review_repo, "commit", "-qm", "set the boundary fixture diff size")
+    assert len(_git(review_repo, *diff_args, "main...HEAD")) == diff_chars
+
+    head_sha = _git(review_repo, "rev-parse", "HEAD").strip()
+    out_file = review_repo / "review_comment.md"
+    monkeypatch.chdir(review_repo)
     monkeypatch.setenv("GEMINI_API_KEY", "test_dummy_key_not_a_secret")
     monkeypatch.setenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
-    monkeypatch.setattr(ar, "collect_filtered_diff", lambda _base: ("+big diff ... gekürzt", True))
+    calls: list[str] = []
 
-    def forbidden_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
-        raise AssertionError("Bei gekürztem Diff darf kein unvollständiger LLM-Aufruf erfolgen.")
+    def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
+        calls.append(user_prompt)
+        if should_abort:
+            return "## Verdict\nCritical / High Findings: 0\nAlles vollständig abgedeckt."
+        return "## Verdict\nCritical/High Findings: 1\n- HIGH: Check the fixture."
 
-    monkeypatch.setattr(ar, "call_gemini_api", forbidden_call)
+    monkeypatch.setattr(ar, "call_gemini_api", fake_call)
 
     rc = ar.main(
         [
@@ -200,12 +253,19 @@ def test_ai_review_truncated_diff_skips_llm_fail_closed_and_is_rejected_by_risk_
             "feat: large critical pr",
             "--output-file",
             str(out_file),
-            "--files",
-            ".github/workflows/ci.yml",
         ]
     )
     assert rc == 0
     body = out_file.read_text(encoding="utf-8")
+    if not should_abort:
+        assert len(calls) == 1
+        assert "HIGH: Check the fixture." in body
+        assert rg.has_current_ai_review(body, head_sha)
+        return
+
+    assert "Alles vollständig abgedeckt." not in body
+    assert "Critical / High Findings: 0" not in body
+    assert calls == []
     assert "TEIL-REVIEW ABGEBROCHEN" in body
     assert "coverage=partial" in body
     assert "Critical/High Findings: UNVOLLSTÄNDIG" in body
@@ -428,33 +488,12 @@ def test_pr_link_cli_rejects_closes_on_vm103_deploy_paths_negative(
 
 
 def test_git_changed_files_and_diff_handle_renames_umlauts_and_diff_relative(
-    tmp_path: Path,
+    review_repo: Path,
 ) -> None:
-    repo = tmp_path / "repo"
-    (repo / "ansible" / "roles" / "demo").mkdir(parents=True)
-    (repo / "docs").mkdir(parents=True)
-    (repo / "ansible" / "tasks.yml").write_text("---\n", encoding="utf-8")
+    _git(review_repo, "mv", "ansible/tasks.yml", "docs/tasks.yml")
+    _git(review_repo, "commit", "-qm", "move Ansible file")
 
-    def run_git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
-
-    run_git("init", "-q", "-b", "main")
-    run_git("config", "user.email", "ci@example.invalid")
-    run_git("config", "user.name", "CI Test")
-    # Explizit diff.relative=true setzen, um Aufrufe aus Unterverzeichnissen zu testen
-    run_git("config", "diff.relative", "true")
-    run_git("add", ".")
-    run_git("commit", "-q", "-m", "init")
-
-    run_git("checkout", "-q", "-b", "feat/move-and-umlaut")
-    run_git("mv", "ansible/tasks.yml", "docs/tasks.yml")
-    (repo / "ansible" / "roles" / "demo" / "überblick.yml").write_text(
-        "demo_flag: true\n", encoding="utf-8"
-    )
-    run_git("add", ".")
-    run_git("commit", "-q", "-m", "move ansible file and add umlaut file")
-
-    docs_cwd = str(repo / "docs")
+    docs_cwd = str(review_repo / "docs")
     changed = pl.git_changed_files("main", cwd=docs_cwd)
     deploy_hits = pl.find_vm103_deploy_paths(changed)
     assert "ansible/tasks.yml" in deploy_hits
@@ -469,6 +508,74 @@ def test_git_changed_files_and_diff_handle_renames_umlauts_and_diff_relative(
     assert truncated is False
     assert "ansible/roles/demo/überblick.yml" in diff_text
     assert "demo_flag: true" in diff_text
+
+
+def test_pr_link_cli_rejects_closes_from_subdirectory(
+    review_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(review_repo / "docs")
+    with pytest.raises(SystemExit) as exc_info:
+        pl.main(
+            [
+                "--title",
+                "Demo",
+                "--summary",
+                "Ansible",
+                "--verification",
+                "pytest",
+                "--issue",
+                "19",
+                "--closes",
+            ]
+        )
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "ansible/roles/demo/überblick.yml" in captured.err
+    assert captured.out == ""
+
+
+def test_risk_gate_cli_classifies_ansible_path_with_umlaut(
+    review_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(review_repo)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    body = review_repo / "evidence.md"
+    body.write_text(
+        "## Verification & Review Evidence\n\n- Git fixture validated locally.\n", encoding="utf-8"
+    )
+
+    rc = rg.main(["--pr-body-file", str(body), "--labels", "verified:high"])
+
+    assert rc == 0
+    summary = capsys.readouterr().out
+    assert "Risk Gate: `HIGH`" in summary
+    assert "ansible/roles/demo/überblick.yml" in summary
+
+
+def test_ai_review_cli_includes_umlaut_diff_and_retains_concrete_finding(
+    review_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(review_repo)
+    monkeypatch.setenv("GEMINI_API_KEY", "test_dummy_key_not_a_secret")
+    monkeypatch.setenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
+    finding = "HIGH: Validate demo_flag before applying this role."
+
+    def fake_call(*, api_key: str, model: str, user_prompt: str, timeout_s: int = 35) -> str:
+        assert "ansible/roles/demo/überblick.yml" in user_prompt
+        assert "+demo_flag: true" in user_prompt
+        return f"## Verdict\nCritical/High Findings: 1\n- {finding}"
+
+    monkeypatch.setattr(ar, "call_gemini_api", fake_call)
+    head_sha = _git(review_repo, "rev-parse", "HEAD").strip()
+    out_file = review_repo / "review.md"
+
+    rc = ar.main(["--base-ref", "main", "--head-sha", head_sha, "--output-file", str(out_file)])
+
+    assert rc == 0
+    assert out_file.is_file(), "The HIGH-risk Ansible change must generate an automatic review."
+    body = out_file.read_text(encoding="utf-8")
+    assert finding in body
+    assert rg.has_current_ai_review(body, head_sha)
 
 
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
