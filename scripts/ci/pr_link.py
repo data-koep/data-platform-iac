@@ -8,11 +8,13 @@ und kodiert Titel + fertigen PR-Body direkt in die GitHub-Compare-URL.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
 import urllib.parse
 from collections.abc import Sequence
+from pathlib import Path
 
 import risk_gate as rg
 
@@ -22,6 +24,11 @@ _GITHUB_REMOTE_RE = re.compile(
 
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
+_LOCAL_REVIEW_STATE_FILE = "local-review.json"
+_CLOSING_DIRECTIVE_RE = re.compile(
+    r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)"
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b"
+)
 _VM103_DEPLOY_PREFIXES: tuple[str, ...] = ("ansible/", "stacks/", "dbt/", "dagu/")
 _VM103_DEPLOY_BASENAME_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),
@@ -57,6 +64,169 @@ def learning_logs_updated(changed_files: Sequence[str]) -> bool:
     return _LEARNING_LOG_FILES.issubset(normalized)
 
 
+def neutralize_issue_closing_keywords(text: str) -> str:
+    """Verhindert, dass importierter Review-Text auf GitHub versehentlich Issues schließt."""
+    return _CLOSING_DIRECTIVE_RE.sub(r"\1\2Nr. \3", text)
+
+
+def _query_remote_ref_sha(ref_name: str, *, cwd: str | None = None) -> str | None:
+    """Fragt den aktuellen Commit-SHA einer Branch-Ref live von `origin` ab."""
+    proc = subprocess.run(
+        ["git", "ls-remote", "--heads", "origin", ref_name],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    expected_ref = f"refs/heads/{ref_name}"
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[1].strip() == expected_ref:
+            return parts[0].strip()
+    return None
+
+
+def load_local_review_evidence(
+    git_dir: Path,
+    *,
+    head_sha: str,
+    base_branch: str,
+    expected_merge_base: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Lädt ein aktuelles, sauberes lokales Codex-Review aus `.git/local-review.json`."""
+    state_path = git_dir / _LOCAL_REVIEW_STATE_FILE
+    if not state_path.is_file():
+        return None, None
+
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        return None, f"Hinweis: `{state_path}` ist unlesbar und wird ignoriert."
+
+    if not isinstance(data, dict):
+        return None, f"Hinweis: `{state_path}` hat unerwartetes Format und wird ignoriert."
+
+    recorded_sha = str(data.get("head_sha", "")).strip().lower()
+    current_sha = head_sha.strip().lower()
+    if not recorded_sha or recorded_sha != current_sha:
+        return (
+            None,
+            f"Hinweis: Lokales Review stammt von Commit `{recorded_sha[:8] or '?'}` "
+            f"(aktuell: `{current_sha[:8]}`) – nicht automatisch übernommen.",
+        )
+
+    if data.get("clean_tree") is not True:
+        return (
+            None,
+            "Hinweis: Lokales Review lief auf dirty Arbeitskopie – nicht automatisch übernommen.",
+        )
+
+    scope = str(data.get("scope", "")).strip()
+    base_ref = str(data.get("base_ref") or "").strip()
+    allowed_bases = {base_branch, f"origin/{base_branch}"}
+    if not scope.startswith("base:") or base_ref not in allowed_bases:
+        return (
+            None,
+            f"Hinweis: Lokales Review hatte Scope `{scope or '?'}` statt Basis `{base_branch}` "
+            "– nicht automatisch übernommen.",
+        )
+
+    recorded_mb = str(data.get("merge_base_sha") or "").strip().lower()
+    if expected_merge_base and (
+        not recorded_mb or recorded_mb != expected_merge_base.strip().lower()
+    ):
+        return (
+            None,
+            f"Hinweis: Lokales Review hatte Merge-Base `{recorded_mb[:8] or '?'}` "
+            f"statt `origin/{base_branch}` (`{expected_merge_base[:8]}`) "
+            "– nicht automatisch übernommen.",
+        )
+
+    summary = neutralize_issue_closing_keywords(str(data.get("summary", "")).strip())
+    if not summary:
+        return None, "Hinweis: Lokales Review enthält keine Zusammenfassung – ignoriert."
+
+    model = neutralize_issue_closing_keywords(str(data.get("model") or "").strip())
+    model_part = f", `{model}`" if model else ""
+    return f"Codex CLI lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
+
+
+def _try_load_repo_local_review(
+    base_branch: str,
+    *,
+    head_branch: str | None = None,
+    require_remote_head_sync: bool = False,
+    cwd: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Liest `.git/local-review.json` des aktuellen Repos ohne bestehende Git-Mocks zu brechen."""
+    try:
+        raw_git_dir = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        base_tracking_sha = subprocess.run(
+            ["git", "rev-parse", f"origin/{base_branch}"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        merge_base = subprocess.run(
+            ["git", "merge-base", f"origin/{base_branch}", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except OSError, subprocess.CalledProcessError:
+        return None, None
+
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    git_dir = Path(raw_git_dir)
+    if not git_dir.is_absolute():
+        git_dir = (base_dir / git_dir).resolve()
+
+    if not (git_dir / _LOCAL_REVIEW_STATE_FILE).is_file():
+        return None, None
+
+    if require_remote_head_sync and head_branch:
+        live_head = _query_remote_ref_sha(head_branch, cwd=cwd)
+        live_base = _query_remote_ref_sha(base_branch, cwd=cwd)
+        if live_head != head_sha:
+            return (
+                None,
+                f"Hinweis: Lokaler HEAD (`{head_sha[:8]}`) stimmt nicht mit Remote "
+                f"`origin/{head_branch}` (`{(live_head or 'nicht gepusht')[:8]}`) überein – "
+                "lokales Review erst nach `git push` automatisch in Compare-URL übernehmen.",
+            )
+        if live_base != base_tracking_sha:
+            return (
+                None,
+                f"Hinweis: Lokales `origin/{base_branch}` (`{base_tracking_sha[:8]}`) weicht "
+                f"vom Live-Remote (`{(live_base or 'unbekannt')[:8]}`) ab – bitte `git fetch` "
+                "ausführen und Review gegen aktuellen Basis-Stand prüfen.",
+            )
+
+    return load_local_review_evidence(
+        git_dir,
+        head_sha=head_sha,
+        base_branch=base_branch,
+        expected_merge_base=merge_base,
+    )
+
+
 def build_pr_body(
     *,
     issue: str | None,
@@ -66,6 +236,7 @@ def build_pr_body(
     verification: str,
     learning_logged: bool = False,
     closes: bool = False,
+    cross_model_review: str | None = None,
 ) -> str:
     if issue:
         issue_keyword = "Closes" if closes else "Refs"
@@ -79,6 +250,12 @@ def build_pr_body(
         else "- [ ] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und "
         "`docs/harness-log.csv` (noch nicht im Diff)\n"
     )
+    review_line = (
+        neutralize_issue_closing_keywords(cross_model_review.strip())
+        if cross_model_review and cross_model_review.strip()
+        else "Wird bei `HIGH`/`CRITICAL` automatisch als PR-Kommentar "
+        "erstellt (oder per lokalem `scripts/local_review.py` / frischem Chat ergänzt)."
+    )
     return (
         "## Zusammenfassung & Issue\n\n"
         f"- **Issue:** {issue_line}\n"
@@ -87,8 +264,7 @@ def build_pr_body(
         f"- **Kurzbeschreibung:** {summary}\n\n"
         "## Verification & Review Evidence\n\n"
         f"- **Real-Scope-Verification (`red`-to-`green`):** {verification}\n"
-        "- **Cross-Model-Review:** Wird bei `HIGH`/`CRITICAL` automatisch als PR-Kommentar "
-        "erstellt (oder per frischem Chat ergänzt).\n\n"
+        f"- **Cross-Model-Review:** {review_line}\n\n"
         "## Checkliste\n\n"
         "- [x] PR bleibt kompakt und entspricht den Non-Goals des Issues\n"
         "- [x] Keine unbegründeten `# noqa`, `# type: ignore` oder `@pytest.mark.skip`\n"
@@ -135,6 +311,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Zusammenarbeits-Modus",
     )
     parser.add_argument("--base", default="main", help="Ziel-Branch (Standard: main)")
+    parser.add_argument(
+        "--review-summary",
+        default=None,
+        help="Expliziter Cross-Model-Review-Nachweis (überschreibt `.git/local-review.json`)",
+    )
+    parser.add_argument(
+        "--print-body",
+        action="store_true",
+        help="Gibt statt der Compare-URL den fertigen Markdown-PR-Body direkt auf stdout aus",
+    )
     args = parser.parse_args(argv)
 
     remote_url = _git_stdout(["remote", "get-url", "origin"])
@@ -150,6 +336,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"red-to-green, stattdessen Standard `Refs #` nutzen): {preview}"
             )
     risk_level, _ = rg.classify_paths(changed)
+    cross_model_review = args.review_summary
+    if cross_model_review is None:
+        cross_model_review, stale_note = _try_load_repo_local_review(
+            args.base,
+            head_branch=branch,
+            require_remote_head_sync=not args.print_body,
+        )
+        if stale_note:
+            sys.stderr.write(stale_note + "\n")
     body = build_pr_body(
         issue=args.issue,
         mode=args.mode,
@@ -158,7 +353,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         verification=args.verification,
         learning_logged=learning_logs_updated(changed),
         closes=args.closes,
+        cross_model_review=cross_model_review,
     )
+    if args.print_body:
+        sys.stdout.write(body)
+        return 0
     url = build_compare_url(
         repo=repo,
         base_branch=args.base,

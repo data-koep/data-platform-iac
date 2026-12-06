@@ -515,3 +515,417 @@ def test_run_playbook_wrapper_aborts_apply_when_preflight_fails_negative(tmp_pat
     assert calls == ["site.yml --check --diff"], (
         "Apply darf nach fehlgeschlagenem Pre-Flight nicht laufen"
     )
+
+
+# ---------------- 7. Ansible Check-Mode- & Idempotenz-Policies ---------------- #
+
+_SIMPLE_JINJA_VAR_RE = re.compile(r"^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
+_SERVICE_MODULES = frozenset(
+    {
+        "ansible.builtin.systemd_service",
+        "ansible.builtin.systemd",
+        "ansible.builtin.service",
+        "systemd_service",
+        "systemd",
+        "service",
+    }
+)
+_COMMAND_MODULES = frozenset(
+    {"ansible.builtin.command", "ansible.builtin.shell", "command", "shell"}
+)
+_FILE_OWNER_MODULES = frozenset(
+    {
+        "ansible.builtin.file",
+        "ansible.builtin.copy",
+        "ansible.builtin.template",
+        "file",
+        "copy",
+        "template",
+    }
+)
+_USER_GROUP_MODULES = frozenset({"ansible.builtin.user", "ansible.builtin.group", "user", "group"})
+
+
+def _iter_ansible_tasks(raw: Any) -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return tasks
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        tasks.append(item)
+        for nested_key in ("block", "rescue", "always"):
+            if isinstance(item.get(nested_key), list):
+                tasks.extend(_iter_ansible_tasks(item[nested_key]))
+    return tasks
+
+
+_STANDALONE_NOT_CHECK_MODE_RE = re.compile(
+    r"(?i)^\s*(?:not\s+\(?\s*ansible_check_mode(?:\s*\|\s*bool)?\s*\)?|"
+    r"ansible_check_mode(?:\s*\|\s*bool)?\s*(?:==|is)\s*false)\s*$"
+)
+_HANDLER_STAT_OR_CHECK_MODE_RE = re.compile(
+    r"(?i)^\s*not\s+\(?\s*ansible_check_mode(?:\s*\|\s*bool)?\s*\)?\s+or\s+"
+    r"\(?\s*[A-Za-z_][A-Za-z0-9_]*\.stat\.exists(?:\s*\|\s*default\s*\(\s*false\s*\))?\s*\)?\s*$"
+)
+
+
+def _when_excludes_check_mode(task: dict[str, Any], *, allow_stat_exists_or: bool = False) -> bool:
+    """Prüft, dass die gesamte `when`-Bedingung (oder ein Listeneintrag) Check-Mode ausschließt."""
+    when = task.get("when")
+    entries: list[str]
+    if isinstance(when, str):
+        entries = [when]
+    elif isinstance(when, list):
+        entries = [str(cond) for cond in when]
+    else:
+        return False
+
+    for entry in entries:
+        if _STANDALONE_NOT_CHECK_MODE_RE.match(entry):
+            return True
+        if allow_stat_exists_or and _HANDLER_STAT_OR_CHECK_MODE_RE.match(entry):
+            return True
+    return False
+
+
+def _resolve_simple_var(value: Any, defaults: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        match = _SIMPLE_JINJA_VAR_RE.match(value.strip())
+        if match and match.group(1) in defaults:
+            return defaults[match.group(1)]
+    return value
+
+
+_PINNED_DIGEST_RE = re.compile(r"^(?:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$", re.IGNORECASE)
+_INLINE_JINJA_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _iter_yaml_files(root: Path, *, recursive: bool = False) -> list[Path]:
+    if not root.is_dir():
+        return []
+    glob_fn = root.rglob if recursive else root.glob
+    files = [*glob_fn("*.yml"), *glob_fn("*.yaml")]
+    return sorted(set(files))
+
+
+def _load_role_defaults(role_dir: Path) -> dict[str, Any]:
+    for name in ("main.yml", "main.yaml"):
+        defaults_path = role_dir / "defaults" / name
+        if defaults_path.is_file():
+            loaded = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+    return {}
+
+
+def _resolve_inline_vars(text: str, defaults: dict[str, Any]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in defaults and defaults[key] is not None:
+            return str(defaults[key]).strip()
+        return match.group(0)
+
+    return _INLINE_JINJA_VAR_RE.sub(_replace, text).strip()
+
+
+def find_unguarded_ansible_handlers(roles_root: Path) -> list[str]:
+    """Prüft, dass Service-Restart- und Command-Handler im Check-Mode abgesichert sind."""
+    violations: list[str] = []
+    if not roles_root.is_dir():
+        return violations
+    for role_dir in sorted(p for p in roles_root.iterdir() if p.is_dir()):
+        for handler_file in _iter_yaml_files(role_dir / "handlers"):
+            data = yaml.safe_load(handler_file.read_text(encoding="utf-8"))
+            for task in _iter_ansible_tasks(data):
+                name = str(task.get("name", "<unnamed>"))
+                is_service_or_cmd = False
+                needs_guard = False
+                for mod in _COMMAND_MODULES:
+                    if mod in task:
+                        is_service_or_cmd = True
+                        needs_guard = True
+                for mod in _SERVICE_MODULES:
+                    if mod in task:
+                        is_service_or_cmd = True
+                        mod_args = task.get(mod)
+                        if isinstance(mod_args, dict) and str(mod_args.get("state", "")) in {
+                            "started",
+                            "restarted",
+                        }:
+                            needs_guard = True
+                if not is_service_or_cmd:
+                    continue
+                if task.get("check_mode") is False:
+                    violations.append(
+                        f"{handler_file.as_posix()} [{name}]: "
+                        "Handler darf `check_mode: false` nicht erzwingen"
+                    )
+                    continue
+                if needs_guard and not _when_excludes_check_mode(task, allow_stat_exists_or=True):
+                    violations.append(
+                        f"{handler_file.as_posix()} [{name}]: "
+                        "Handler braucht `not ansible_check_mode`-Guard"
+                    )
+    return violations
+
+
+def find_symbolic_self_created_owners(roles_root: Path) -> list[str]:
+    """Verhindert Check-Mode-`chown failed` durch symbolische Rollen-User statt UID/GID."""
+    violations: list[str] = []
+    if not roles_root.is_dir():
+        return violations
+    for role_dir in sorted(p for p in roles_root.iterdir() if p.is_dir()):
+        defaults = _load_role_defaults(role_dir)
+        task_files = _iter_yaml_files(role_dir / "tasks")
+        all_tasks: list[tuple[Path, dict[str, Any]]] = []
+        created_names: set[str] = set()
+
+        for tf in task_files:
+            loaded = yaml.safe_load(tf.read_text(encoding="utf-8"))
+            for task in _iter_ansible_tasks(loaded):
+                all_tasks.append((tf, task))
+                for mod in _USER_GROUP_MODULES:
+                    mod_args = task.get(mod)
+                    if not isinstance(mod_args, dict):
+                        continue
+                    if str(mod_args.get("state", "present")) == "absent":
+                        continue
+                    # Gruppenzuweisung an vorbestehenden User (z. B. `target_user` -> `docker`)
+                    if (
+                        mod in {"ansible.builtin.user", "user"}
+                        and mod_args.get("append") is True
+                        and "uid" not in mod_args
+                        and mod_args.get("system") is not True
+                    ):
+                        continue
+                    raw_name = mod_args.get("name")
+                    if raw_name is None:
+                        continue
+                    for cand in (raw_name, _resolve_simple_var(raw_name, defaults)):
+                        cand_str = str(cand).strip()
+                        if cand_str and not cand_str.isdigit():
+                            created_names.add(cand_str)
+
+        if not created_names:
+            continue
+
+        for tf, task in all_tasks:
+            if _when_excludes_check_mode(task):
+                continue
+            name = str(task.get("name", "<unnamed>"))
+            for mod in _FILE_OWNER_MODULES:
+                mod_args = task.get(mod)
+                if not isinstance(mod_args, dict):
+                    continue
+                for attr in ("owner", "group"):
+                    raw_val = mod_args.get(attr)
+                    if raw_val is None:
+                        continue
+                    resolved = _resolve_simple_var(raw_val, defaults)
+                    if isinstance(resolved, int) or str(resolved).strip().isdigit():
+                        continue
+                    if (
+                        str(raw_val).strip() in created_names
+                        or str(resolved).strip() in created_names
+                    ):
+                        violations.append(
+                            f"{tf.as_posix()} [{name}]: `{attr}: {raw_val}` referenziert "
+                            "symbolischen Rollen-User/Group statt numerischer UID/GID"
+                        )
+    return violations
+
+
+def find_unpinned_get_url_tasks(ansible_root: Path) -> list[str]:
+    """Prüft, dass jeder `get_url`-Task einen gepinnten SHA256/SHA512-Digest trägt."""
+    violations: list[str] = []
+    if not ansible_root.is_dir():
+        return violations
+    yaml_files: list[Path] = []
+    for entry_pb in ("site.yml", "site.yaml"):
+        candidate = ansible_root / entry_pb
+        if candidate.is_file():
+            yaml_files.append(candidate)
+    for sub in ("roles", "playbooks"):
+        yaml_files.extend(_iter_yaml_files(ansible_root / sub, recursive=True))
+
+    roles_root = ansible_root / "roles"
+    for path in yaml_files:
+        defaults: dict[str, Any] = {}
+        try:
+            rel_to_roles = path.relative_to(roles_root)
+            if rel_to_roles.parts:
+                defaults = _load_role_defaults(roles_root / rel_to_roles.parts[0])
+        except ValueError:
+            pass
+
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        tasks_to_check: list[dict[str, Any]] = []
+        if isinstance(loaded, list):
+            play_sections = ("pre_tasks", "tasks", "post_tasks", "handlers")
+            for entry in loaded:
+                if isinstance(entry, dict) and any(section in entry for section in play_sections):
+                    for section in play_sections:
+                        tasks_to_check.extend(_iter_ansible_tasks(entry.get(section)))
+                else:
+                    tasks_to_check.extend(_iter_ansible_tasks([entry]))
+        for task in tasks_to_check:
+            for mod in ("ansible.builtin.get_url", "get_url"):
+                mod_args = task.get(mod)
+                if not isinstance(mod_args, dict):
+                    continue
+                raw_checksum = mod_args.get("checksum")
+                resolved_checksum = (
+                    _resolve_inline_vars(raw_checksum, defaults)
+                    if isinstance(raw_checksum, str)
+                    else ""
+                )
+                if not _PINNED_DIGEST_RE.match(resolved_checksum):
+                    task_name = str(task.get("name", "<unnamed>"))
+                    violations.append(
+                        f"{path.as_posix()} [{task_name}]: "
+                        f"`get_url` ohne gepinnten SHA256/512-Digest (`{raw_checksum}`)"
+                    )
+    return violations
+
+
+def test_ansible_handlers_have_check_mode_guards_and_negative(tmp_path: Path) -> None:
+    violations = find_unguarded_ansible_handlers(REPO_ROOT / "ansible" / "roles")
+    assert not violations, "Ungeguardete Ansible-Handler gefunden:\n" + "\n".join(violations)
+
+    bad_handler = tmp_path / "demo" / "handlers" / "main.yml"
+    bad_handler.parent.mkdir(parents=True)
+    bad_handler.write_text(
+        "---\n"
+        "- name: Restart demo missing guard\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: demo\n"
+        "    state: restarted\n"
+        "- name: Restart demo inverted guard\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: demo\n"
+        "    state: restarted\n"
+        "  when: ansible_check_mode\n"
+        "- name: Restart demo bypassed by or flag\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: demo\n"
+        "    state: restarted\n"
+        "  when: not ansible_check_mode or force_restart\n"
+        "- name: Restart demo forces real execution in check mode\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: demo\n"
+        "    state: restarted\n"
+        "  when: not ansible_check_mode or (demo_bin.stat.exists | default(false))\n"
+        "  check_mode: false\n"
+        "- name: Reload ssh forces real execution in check mode\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: ssh\n"
+        "    state: reloaded\n"
+        "  check_mode: false\n",
+        encoding="utf-8",
+    )
+    assert len(find_unguarded_ansible_handlers(tmp_path)) == 5
+
+
+def test_ansible_roles_use_numeric_uid_for_self_created_users_and_negative(tmp_path: Path) -> None:
+    violations = find_symbolic_self_created_owners(REPO_ROOT / "ansible" / "roles")
+    assert not violations, "Symbolische Rollen-Owner gefunden:\n" + "\n".join(violations)
+
+    role = tmp_path / "bad_role"
+    (role / "defaults").mkdir(parents=True)
+    (role / "tasks").mkdir(parents=True)
+    (role / "defaults" / "main.yml").write_text(
+        "demo_user: demo-svc\ndemo_uid: 70\n", encoding="utf-8"
+    )
+    (role / "tasks" / "main.yml").write_text(
+        "---\n"
+        "- name: Create user\n"
+        "  ansible.builtin.user:\n"
+        '    name: "{{ demo_user }}"\n'
+        '    uid: "{{ demo_uid }}"\n'
+        "- name: Create dir with symbolic owner (bf16508 regression)\n"
+        "  ansible.builtin.file:\n"
+        "    path: /srv/data/demo\n"
+        "    state: directory\n"
+        '    owner: "{{ demo_user }}"\n'
+        '    group: "{{ demo_uid }}"\n'
+        "- name: Inverted check-mode guard must still fail\n"
+        "  ansible.builtin.file:\n"
+        "    path: /srv/data/demo2\n"
+        "    state: directory\n"
+        '    owner: "{{ demo_user }}"\n'
+        '    group: "{{ demo_uid }}"\n'
+        "  when: ansible_check_mode\n"
+        "- name: Or-bypassed check-mode guard must still fail\n"
+        "  ansible.builtin.file:\n"
+        "    path: /srv/data/demo3\n"
+        "    state: directory\n"
+        '    owner: "{{ demo_user }}"\n'
+        '    group: "{{ demo_uid }}"\n'
+        "  when: not ansible_check_mode or force_chown\n",
+        encoding="utf-8",
+    )
+    hits = find_symbolic_self_created_owners(tmp_path)
+    assert len(hits) == 3
+    assert all("owner" in hit for hit in hits)
+
+
+def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None:
+    violations = find_unpinned_get_url_tasks(REPO_ROOT / "ansible")
+    assert not violations, "`get_url` ohne Checksum gefunden:\n" + "\n".join(violations)
+
+    bad_tasks = tmp_path / "roles" / "demo" / "tasks" / "main.yml"
+    bad_tasks.parent.mkdir(parents=True)
+    bad_tasks.write_text(
+        "---\n"
+        "- name: Unpinned download\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key.gpg\n"
+        "    dest: /etc/apt/keyrings/demo.gpg\n"
+        "- name: Bare null checksum download\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key2.gpg\n"
+        "    dest: /etc/apt/keyrings/demo2.gpg\n"
+        "    checksum:\n"
+        "- name: Unpinned checksum URL download\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key3.gpg\n"
+        "    dest: /etc/apt/keyrings/demo3.gpg\n"
+        "    checksum: sha256:https://example.invalid/SHA256SUMS\n"
+        "- name: Overlong sha256 digest\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key4.gpg\n"
+        "    dest: /etc/apt/keyrings/demo4.gpg\n"
+        f"    checksum: sha256:{'a' * 65}\n"
+        "- name: Truncated sha512 digest\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key5.gpg\n"
+        "    dest: /etc/apt/keyrings/demo5.gpg\n"
+        f"    checksum: sha512:{'b' * 64}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "site.yml").write_text(
+        "---\n"
+        "- name: Entry playbook with unpinned pre_task\n"
+        "  hosts: localhost\n"
+        "  pre_tasks:\n"
+        "    - name: Unpinned site.yml download\n"
+        "      ansible.builtin.get_url:\n"
+        "        url: https://example.invalid/site.gpg\n"
+        "        dest: /etc/apt/keyrings/site.gpg\n",
+        encoding="utf-8",
+    )
+    bad_post_play = tmp_path / "playbooks" / "post_only.yaml"
+    bad_post_play.parent.mkdir(parents=True)
+    bad_post_play.write_text(
+        "---\n"
+        "- name: Post-tasks-only play\n"
+        "  hosts: localhost\n"
+        "  post_tasks:\n"
+        "    - name: Unpinned post_task download\n"
+        "      ansible.builtin.get_url:\n"
+        "        url: https://example.invalid/post.gpg\n"
+        "        dest: /etc/apt/keyrings/post.gpg\n",
+        encoding="utf-8",
+    )
+    assert len(find_unpinned_get_url_tasks(tmp_path)) == 7

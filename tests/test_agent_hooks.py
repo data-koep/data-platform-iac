@@ -79,6 +79,8 @@ def test_hooks_json_references_existing_executable_scripts() -> None:
         "gh auth status",
         "gh issue list",
         "gh pr view 1",
+        "codex login status",
+        "codex review --base origin/main",
     ],
 )
 def test_h1_allows_safe_commands(cmd: str) -> None:
@@ -171,6 +173,7 @@ def test_h2_allows_non_sensitive_reads_and_placeholder_writes() -> None:
         "creds/my-service-account-key.json",
         "certs/tls.key",
         "/home/dko/.config/gh/hosts.yml",
+        "/home/dko/.codex/auth.json",
     ],
 )
 def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
@@ -190,6 +193,8 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
         "wc -l < .env",
         "cat ~/.config/gh/hosts.yml",
         "python3 -c \"print(open('/home/dko/.config/gh/hosts.yml').read())\"",
+        "cat ~/.codex/auth.json",
+        "python3 -c \"print(open('/home/dko/.codex/auth.json').read())\"",
         "gh auth token",
         'bash -c "gh auth token"',
     ],
