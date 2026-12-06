@@ -8,7 +8,10 @@ allow_web_upgrade: false
 default_shell: /bin/bash
 
 auth:
-  mode: none
+  mode: basic
+  basic:
+    username: "{{ dagu_auth_username }}"
+    password_file: "{{ dagu_auth_password_file }}"
 
 permissions:
   write_dags: false

@@ -37,14 +37,22 @@ dagu_manage_service: true
 dagu_root_owner: root
 dagu_root_group: root
 
-# Bind-Adresse & Zeitzone (strikt Loopback; HTTPS ausschliesslich ueber Tailscale Serve)
+# Bind-Adresse, Auth & Zeitzone (strikt Loopback; HTTPS ausschliesslich ueber Tailscale Serve)
 dagu_bind_host: "127.0.0.1"
 dagu_bind_port: 8080
 dagu_timezone: "Europe/Berlin"
+dagu_auth_username: "dagu_admin"
+dagu_auth_password: "{{ lookup('env', 'DAGU_BASIC_AUTH_PASSWORD') | default('', true) }}"
+dagu_auth_password_file: "{{ dagu_config_dir }}/auth.password"
 dagu_tailscale_bin_path: /usr/bin/tailscale
 dagu_tailscale_serve_enabled: true
 dagu_tailscale_serve_https_port: 443
-dagu_tailscale_serve_target: "http://{{ dagu_bind_host }}:{{ dagu_bind_port }}"
+dagu_tailscale_serve_target: >-
+  http://{{
+    ('[' ~ (dagu_bind_host | string | trim) ~ ']')
+    if (':' in (dagu_bind_host | string | trim))
+    else (dagu_bind_host | string | trim)
+  }}:{{ dagu_bind_port }}
 
 # Inkasso-Wrapper-Parameter
 dagu_inkasso_stack_dir: "{{ stacks_root | default('/opt/stacks') }}/inkasso"

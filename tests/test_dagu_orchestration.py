@@ -571,6 +571,25 @@ def check_dagu_config_hardening(
     if isinstance(port, bool) or not isinstance(port, int) or not (1024 <= port <= 65535):
         errors.append(f"{rel_path}: `port` muss in 1024..65535 liegen (gefunden: {port!r})")
 
+    auth = data.get("auth")
+    if not isinstance(auth, dict) or auth.get("mode") != "basic":
+        errors.append(
+            f"{rel_path}: `auth.mode: basic` erforderlich (kein unauthentifizierter Tailnet-Start)"
+        )
+    else:
+        basic = auth.get("basic")
+        if not isinstance(basic, dict):
+            errors.append(f"{rel_path}: `auth.basic`-Block fehlt")
+        else:
+            if not str(basic.get("username", "")).strip():
+                errors.append(f"{rel_path}: `auth.basic.username` darf nicht leer sein")
+            if not str(basic.get("password_file", "")).strip():
+                errors.append(f"{rel_path}: `auth.basic.password_file` (0400-Secret) fehlt")
+            if str(basic.get("password", "")).strip():
+                errors.append(
+                    f"{rel_path}: Inline-`auth.basic.password` verboten (`password_file` nutzen)"
+                )
+
     perms = data.get("permissions")
     if not isinstance(perms, dict) or perms.get("write_dags") is not False:
         errors.append(f"{rel_path}: `permissions.write_dags: false` erforderlich")
@@ -691,9 +710,10 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
             is_tailscale = bool(tokens) and Path(tokens[0]).name == "tailscale"
             if is_tailscale and len(tokens) >= 2 and tokens[1] in {"serve", "funnel"}:
                 seen_serve_section = True
-            if is_tailscale and len(tokens) >= 2 and tokens[1] == "funnel" and "off" not in tokens:
+            if is_tailscale and len(tokens) >= 2 and tokens[1] == "funnel":
                 errors.append(
-                    f"{tf.name} [{task_name}]: `tailscale funnel` (Public-Internet) verboten"
+                    f"{tf.name} [{task_name}]: `tailscale funnel` verboten "
+                    "(`tailscale serve --bg` setzt Tailnet-only und loescht Funnel direkt)"
                 )
             if (
                 is_tailscale
@@ -1127,6 +1147,8 @@ def test_config_hardening_positive_and_negative() -> None:
         "port: 8080\n"
         "check_updates: false\n"
         "allow_web_upgrade: false\n"
+        "auth:\n  mode: basic\n  basic:\n    username: dagu_admin\n"
+        "    password_file: /etc/dagu/auth.password\n"
         "permissions:\n  write_dags: false\n  run_dags: true\n"
         "terminal:\n  enabled: false\n"
         "coordinator:\n  enabled: false\n"
@@ -1146,6 +1168,8 @@ def test_config_hardening_positive_and_negative() -> None:
         good_cfg.replace('"127.0.0.1"', '"0.0.0.0"'),
         good_cfg.replace('"127.0.0.1"', '"::"'),
         good_cfg.replace('"127.0.0.1"', '""'),
+        good_cfg.replace("mode: basic", "mode: none"),
+        good_cfg.replace("password_file: /etc/dagu/auth.password", "password: inline-secret"),
         good_cfg.replace("write_dags: false", "write_dags: true"),
         good_cfg.replace("terminal:\n  enabled: false", "terminal:\n  enabled: true"),
         good_cfg.replace("coordinator:\n  enabled: false", "coordinator:\n  enabled: true"),
@@ -1520,6 +1544,7 @@ def _run_role_check_mode(
         "ANSIBLE_LOCALHOST_WARNING": "False",
         "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
         "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+        "DAGU_BASIC_AUTH_PASSWORD": "test_dagu_basic_auth_check_1234",
     }
     return subprocess.run(
         [
@@ -1625,6 +1650,7 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
         "ANSIBLE_LOCALHOST_WARNING": "False",
         "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
         "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+        "DAGU_BASIC_AUTH_PASSWORD": "test_dagu_basic_auth_check_1234",
     }
 
     # 1. Lokales Apply in tmp_path -> konvergierter Sollzustand
@@ -1639,6 +1665,23 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert apply_res.returncode == 0, (
         f"Lokales Apply fehlgeschlagen:\n{apply_res.stdout}\n{apply_res.stderr}"
     )
+    auth_pw_file = config_dir / "auth.password"
+    assert auth_pw_file.is_file(), "0400 Basic-Auth-Passwortdatei wurde nicht angelegt"
+    assert (auth_pw_file.stat().st_mode & 0o777) == 0o400, (
+        f"auth.password braucht Modus 0400, gefunden {oct(auth_pw_file.stat().st_mode & 0o777)}"
+    )
+
+    # 1b. Fehlendes DAGU_BASIC_AUTH_PASSWORD muss fail-fast abbrechen
+    env_no_pw = {k: v for k, v in env.items() if k != "DAGU_BASIC_AUTH_PASSWORD"}
+    no_pw_res = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check", "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env_no_pw,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert no_pw_res.returncode != 0, "Fehlendes DAGU_BASIC_AUTH_PASSWORD haette scheitern muessen"
 
     # 2. Check-Mode bei exakt passendem Binary-Digest -> changed=0
     clean_check = subprocess.run(
@@ -1730,38 +1773,42 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
         "Tailscale-IP als HTTP-Backend-Bind haette scheitern muessen"
     )
 
-    # 7. Bootstrap-Check-Mode vor Tailscale-Installation/-Verbindung muss passieren + changed melden
+    # 7. Bootstrap-Check-Mode vor Tailscale-Installation ODER bei gestopptem tailscaled (rc=1, leer)
     fresh_systemd = root_dir / "fresh_systemd"
     fresh_systemd.mkdir(exist_ok=True)
-    bootstrap_extra = {
-        **base_extra,
-        "dagu_systemd_unit_path": str(fresh_systemd / "dagu.service"),
-        "dagu_manage_service": True,
-        "dagu_tailscale_serve_enabled": True,
-        "dagu_tailscale_bin_path": str(root_dir / "nonexistent_tailscale"),
-    }
-    bootstrap_check = subprocess.run(
-        [
-            _ansible_playbook_bin(),
-            str(playbook),
-            "--check",
-            "--diff",
-            "-e",
-            json.dumps(bootstrap_extra),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bootstrap_check.returncode == 0, (
-        f"Bootstrap --check vor Tailscale-Verbindung fehlgeschlagen:\n"
-        f"{bootstrap_check.stdout}\n{bootstrap_check.stderr}"
-    )
-    assert "Tailscale ist im Check-Mode noch nicht aktiv/verbunden" in bootstrap_check.stdout
+    stopped_ts = tmp_path / "tailscale_stopped"
+    stopped_ts.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    stopped_ts.chmod(0o755)
+    for ts_candidate in (str(root_dir / "nonexistent_tailscale"), str(stopped_ts)):
+        bootstrap_extra = {
+            **base_extra,
+            "dagu_systemd_unit_path": str(fresh_systemd / "dagu.service"),
+            "dagu_manage_service": True,
+            "dagu_tailscale_serve_enabled": True,
+            "dagu_tailscale_bin_path": ts_candidate,
+        }
+        bootstrap_check = subprocess.run(
+            [
+                _ansible_playbook_bin(),
+                str(playbook),
+                "--check",
+                "--diff",
+                "-e",
+                json.dumps(bootstrap_extra),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bootstrap_check.returncode == 0, (
+            f"Bootstrap --check ({ts_candidate}) fehlgeschlagen:\n"
+            f"{bootstrap_check.stdout}\n{bootstrap_check.stderr}"
+        )
+        assert "Tailscale ist im Check-Mode noch nicht aktiv/verbunden" in bootstrap_check.stdout
 
-    # 8. Funnel-Drift-Recovery: Funnel=true + Proxy aktiv -> `funnel off` UND `serve --bg` laufen
+    # 8. Funnel-Drift-Recovery: `serve --bg` loescht Funnel-Flag direkt (ohne `tailscale funnel`)
     ts_log = tmp_path / "tailscale_calls.log"
     ts_stub = tmp_path / "tailscale"
     ts_stub.write_text(
@@ -1797,6 +1844,50 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert funnel_apply.returncode == 0, funnel_apply.stdout + funnel_apply.stderr
     ts_calls = ts_log.read_text(encoding="utf-8").splitlines()
     assert ts_calls == [
-        "funnel --https=443 off",
         "serve --bg --https=443 http://127.0.0.1:8080",
     ], f"Unerwartete Tailscale-Aufrufe bei Funnel-Drift-Recovery: {ts_calls!r}"
+
+    # 9. IPv6-Loopback (`::1`) kanonisch als `http://[::1]:8080` -> Check-Mode konvergiert changed=0
+    ts_ipv6_stub = tmp_path / "tailscale_ipv6"
+    ts_ipv6_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://[::1]:8080"}}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    ts_ipv6_stub.chmod(0o755)
+    ipv6_extra = {
+        **base_extra,
+        "dagu_bind_host": "::1",
+        "dagu_tailscale_serve_enabled": True,
+        "dagu_tailscale_bin_path": str(ts_ipv6_stub),
+    }
+    ipv6_apply = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(ipv6_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ipv6_apply.returncode == 0, ipv6_apply.stdout + ipv6_apply.stderr
+    ipv6_check = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check", "--diff", "-e", json.dumps(ipv6_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ipv6_check.returncode == 0, ipv6_check.stdout + ipv6_check.stderr
+    assert "changed=0" in ipv6_check.stdout, (
+        f"IPv6-Loopback-Serve konvergierte nicht auf changed=0:\n{ipv6_check.stdout}"
+    )
