@@ -18,4 +18,4 @@
 - [ ] Keine unbegründeten `# noqa`, `# type: ignore`, `@pytest.mark.skip` oder abgeschwächten Tests
 - [ ] Bei DE-Abkürzung: Entscheidungsvorlage vorab abgestimmt
 - [ ] Bei VM-103-Änderungen: Produktiv-Apply erfolgt erst **nach Merge** von `main` (`git pull --ff-only && scripts/run-playbook.sh ...`); Issue bleibt bis nach dem Live-Verify offen
-- [ ] Bei Issue-Abschluss: kurzer Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` ergänzt
+- [ ] Bei Issue-Abschluss oder Harness-/CI-Änderung: kurzer Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` ergänzt

@@ -628,3 +628,13 @@ def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
     assert res_present.passed is True
     assert res_present.learning_log_note is not None
     assert "aktualisiert" in res_present.learning_log_note
+
+    # Eigenständige Harness-/CI-Änderung ohne Closes #n erzeugt ebenfalls einen Hinweis
+    res_harness = rg.evaluate_pr(["scripts/ci/risk_gate.py"], "Refs #3", [])
+    assert res_harness.learning_log_note is not None
+    assert "Harness-/CI-Änderung" in res_harness.learning_log_note
+    assert "noch nicht ergänzt" in res_harness.learning_log_note
+
+    # Reine Doku-/Teil-PRs ohne Closes #n und ohne Harness-Pfade bleiben still
+    res_partial = rg.evaluate_pr(["docs/adr/0001-x.md"], "Refs #3", [])
+    assert res_partial.learning_log_note is None

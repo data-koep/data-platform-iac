@@ -86,6 +86,19 @@ _UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s*.*$")
 _AI_REVIEW_MARKER_RE = re.compile(r"<!--\s*ai-cross-model-review:sha=([0-9a-f]{7,64})\s*-->")
 _CLOSES_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#\d+\b")
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
+_HARNESS_EXACT: frozenset[str] = frozenset(
+    {
+        "AGENTS.md",
+        ".github/CODEOWNERS",
+        "scripts/run-playbook.sh",
+    }
+)
+_HARNESS_PREFIXES: tuple[str, ...] = (
+    ".github/workflows/",
+    "scripts/hooks/",
+    "scripts/ci/",
+    ".agents/",
+)
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
         "tbd",
@@ -236,6 +249,10 @@ def has_current_ai_review(comments_text: str | Sequence[str], head_sha: str) -> 
     return False
 
 
+def _is_harness_path(normalized_path: str) -> bool:
+    return normalized_path in _HARNESS_EXACT or normalized_path.startswith(_HARNESS_PREFIXES)
+
+
 def learning_log_status(changed_paths: Sequence[str], pr_body: str) -> str | None:
     """Erzeugt eine nicht-blockierende Status-Zeile zum Learning-/Harness-Log-Stand."""
     normalized = {normalize_path(p) for p in changed_paths if p.strip()}
@@ -246,12 +263,14 @@ def learning_log_status(changed_paths: Sequence[str], pr_body: str) -> str | Non
             "(`docs/learning-log.md` + `docs/harness-log.csv`)."
         )
     body_without_comments = _HTML_COMMENT_RE.sub("", pr_body)
-    if _CLOSES_ISSUE_RE.search(body_without_comments):
+    is_issue_close = bool(_CLOSES_ISSUE_RE.search(body_without_comments))
+    is_harness_change = any(_is_harness_path(p) for p in normalized)
+    if is_issue_close or is_harness_change:
         missing = sorted(_LEARNING_LOG_FILES - normalized)
         missing_str = ", ".join(f"`{p}`" for p in missing)
+        reason = "Issue-Abschluss" if is_issue_close else "Harness-/CI-Änderung"
         return (
-            f"Hinweis (Issue-Abschluss): {missing_str} noch nicht ergänzt "
-            "(optional, nicht blockierend)."
+            f"Hinweis ({reason}): {missing_str} noch nicht ergänzt (optional, nicht blockierend)."
         )
     return None
 

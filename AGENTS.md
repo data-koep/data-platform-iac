@@ -4,7 +4,7 @@ Schmales Data-Engineering-Monorepo (Ziel: VM 103 `de-platform`; 5-Bausteine-Kern
 
 ## Kontext-Zeiger (bei Bedarf lesen)
 - **Architektur, Scope-Deckel, Risikoklassen & geparkte Ideen:** Lies [docs/adr/0001-platform-architecture-and-workflow.md](docs/adr/0001-platform-architecture-and-workflow.md) vor Stack-, Infra-, CI- oder Scope-Entscheidungen.
-- **Lern- & Harness-Tracking:** Nach jedem abgeschlossenen Issue einen knappen Eintrag in [docs/learning-log.md](docs/learning-log.md) und [docs/harness-log.csv](docs/harness-log.csv) vorschlagen.
+- **Lern- & Harness-Tracking:** Nach jedem abgeschlossenen Issue sowie bei jeder gezielten Harness-/CI-Änderung (`AGENTS.md`, `.github/workflows/`, `scripts/ci/`, `scripts/hooks/`, `scripts/run-playbook.sh`) einen knappen Eintrag in [docs/learning-log.md](docs/learning-log.md) und [docs/harness-log.csv](docs/harness-log.csv) vorschlagen.
 
 ## Wahrheitsquellen & Arbeitsweise
 - **Aufgaben & `WIP = 1`:** Ausschließlich GitHub Issues & Projects (Ziel-Issues statt Lauf-Protokolle); Historie liegt im `git log`.
