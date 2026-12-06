@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Schlanker lokaler Cross-Model-Review-Wrapper um `codex review` (ADR 0001).
 
-Führt `codex review` nicht-interaktiv in einem sauberen, `.env`-freien
+Führt `codex review` nicht-interaktiv ausschließlich in einem sauberen, `.env`-freien
 Temporär-Snapshot des Repos aus (Commit- und Merge-Base-gepinnt) und speichert
 das Ergebnis in `.git/local-review.json`, damit `scripts/ci/pr_link.py` den
 Evidenz-Block automatisch und fälschungssicher vorbefüllen kann.
@@ -38,7 +38,7 @@ _CLEAN_VERDICT_RE = re.compile(
 )
 _CAVEAT_RE = re.compile(
     r"(?i)\b(?:but|however|aber|jedoch|blocker|error|fail(?:s|ed|ing)?|risk|risiko|"
-    r"warning|warnung|bug|regression)\b"
+    r"warning|warnung|bug|regression|not\s+reviewed|unreviewed|partial)\b"
 )
 _BRACKET_PRIORITY_RE = re.compile(r"(?im)^\s*[-*]\s*\[(P[0-3])\]")
 _SEVERITY_TAG_RE = re.compile(
@@ -83,6 +83,15 @@ def resolve_git_context(*, cwd: Path | None = None) -> tuple[Path, Path, str, st
     head_sha = _git_stdout(["rev-parse", "HEAD"], cwd=repo_root)
     clean_tree = not bool(_git_stdout(["status", "--porcelain"], cwd=repo_root))
     return repo_root, git_dir, branch, head_sha, clean_tree
+
+
+def resolve_codex_bin(codex_bin: str = "codex") -> str | None:
+    """Löst `--codex-bin` vor Verzeichniswechsel einmalig auf einen absoluten Pfad auf."""
+    candidate = Path(codex_bin)
+    if candidate.is_file():
+        return str(candidate.resolve())
+    found = shutil.which(codex_bin)
+    return str(Path(found).resolve()) if found else None
 
 
 def prepare_clean_review_snapshot(
@@ -137,7 +146,6 @@ def build_codex_review_cmd(
     codex_bin: str = "codex",
     base_ref: str | None = None,
     commit: str | None = None,
-    uncommitted: bool = False,
     model: str | None = None,
     read_only_sandbox: bool = True,
 ) -> list[str]:
@@ -148,23 +156,22 @@ def build_codex_review_cmd(
     if model:
         encoded = json.dumps(model)
         cmd.extend(["-c", f"model={encoded}", "-c", f"review_model={encoded}"])
-    if uncommitted:
-        cmd.append("--uncommitted")
-    elif commit:
+    if commit:
         cmd.extend(["--commit", commit])
     else:
         cmd.extend(["--base", base_ref or "origin/main"])
     return cmd
 
 
-def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str]:
-    """Prüft Binary-Verfügbarkeit und Codex-Login-Status."""
-    resolved = codex_bin if Path(codex_bin).is_file() else shutil.which(codex_bin)
+def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str, str | None]:
+    """Prüft Binary-Verfügbarkeit + Login-Status und liefert den absoluten Binary-Pfad."""
+    resolved = resolve_codex_bin(codex_bin)
     if not resolved:
         return (
             False,
             f"Codex-CLI (`{codex_bin}`) nicht gefunden. "
             "Bitte installieren oder `--codex-bin` setzen.",
+            None,
         )
     proc = subprocess.run(
         [resolved, "login", "status"],
@@ -178,8 +185,9 @@ def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str]:
             False,
             "Codex-CLI ist nicht eingeloggt. Bitte einmalig `codex login` "
             "(oder `codex login --device-auth`) im Terminal ausführen.",
+            resolved,
         )
-    return True, detail or "Logged in"
+    return True, detail or "Logged in", resolved
 
 
 def extract_reviewer_model(*texts: str, requested_model: str | None = None) -> str | None:
@@ -224,13 +232,13 @@ def summarize_review_output(output: str, *, max_len: int = 180) -> str:
 
     counts = count_review_findings(text)
     substantive = _substantive_lines(text)
-    first_substantive = substantive[0] if substantive else ""
+    joined_preview = " ".join(substantive[:3])
 
     if counts:
         order = ("BLOCKER", "P0", "P1", "RISIKO", "P2", "P3", "HINWEIS")
         ordered = [f"{k}={counts[k]}" for k in order if k in counts]
         prefix = f"Findings ({', '.join(ordered)})"
-        combined = f"{prefix} – {first_substantive}" if first_substantive else prefix
+        combined = f"{prefix} – {joined_preview}" if joined_preview else prefix
     elif (
         substantive
         and len(substantive) <= 2
@@ -238,8 +246,15 @@ def summarize_review_output(output: str, *, max_len: int = 180) -> str:
         and not _CAVEAT_RE.search(text)
     ):
         return "0 Blocker/Risiken (keine Findings)"
+    elif substantive and _CLEAN_VERDICT_RE.match(substantive[0]):
+        caveat_tail = " ".join(substantive[1:3])
+        combined = (
+            f"Unklares Verdict – {caveat_tail}"
+            if caveat_tail
+            else f"Unklares Verdict – {joined_preview}"
+        )
     else:
-        combined = first_substantive or "Codex-Review abgeschlossen"
+        combined = joined_preview or "Codex-Review abgeschlossen"
 
     if len(combined) > max_len:
         return combined[: max_len - 1].rstrip() + "…"
@@ -257,7 +272,9 @@ def write_review_state(git_dir: Path, payload: dict[str, Any]) -> Path:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Lokales Cross-Model-Review via `codex review` (mit State für `pr_link.py`)."
+        description=(
+            "Lokales Cross-Model-Review via `codex review` im isolierten, `.env`-freien Snapshot."
+        )
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -268,12 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode_group.add_argument(
         "--commit",
         default=None,
-        help="Einzelnen Commit (SHA) gezielt nachprüfen",
-    )
-    mode_group.add_argument(
-        "--uncommitted",
-        action="store_true",
-        help="Aktuelle uncommittete Arbeitskopie prüfen (wird nicht als HEAD-Evidenz gestempelt)",
+        help="Einzelnen committeten SHA gezielt nachprüfen",
     )
     parser.add_argument(
         "--model",
@@ -292,13 +304,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    ok_auth, auth_msg = check_codex_auth(args.codex_bin)
-    if not ok_auth:
+    ok_auth, auth_msg, resolved_codex_bin = check_codex_auth(args.codex_bin)
+    if not ok_auth or resolved_codex_bin is None:
         sys.stderr.write(f"[local-review] {auth_msg}\n")
         return 2
 
     repo_root, git_dir, branch, head_sha, clean_tree = resolve_git_context()
-    base_mode = not args.uncommitted and not args.commit
+    base_mode = not args.commit
     base_ref = args.base or "origin/main"
     merge_base_sha: str | None = None
     resolved_commit: str | None = None
@@ -312,43 +324,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({len(changed)} Dateien) | Basis: `{base_ref}` ({merge_base_sha[:8]}) | "
             f"Auth: {auth_msg}\n"
         )
-    elif args.commit:
+    else:
         resolved_commit = _git_stdout(["rev-parse", f"{args.commit}^{{commit}}"], cwd=repo_root)
         sys.stderr.write(
             f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Commit: `{resolved_commit[:8]}` "
             f"| Auth: {auth_msg}\n"
         )
-    else:
-        sys.stderr.write(
-            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Modus: `--uncommitted` | "
-            f"Auth: {auth_msg}\n"
-        )
 
-    if args.uncommitted:
+    snapshot_target = resolved_commit or head_sha
+    with tempfile.TemporaryDirectory(prefix="codex-review-snapshot-") as tmp_dir:
+        snapshot_repo = prepare_clean_review_snapshot(
+            repo_root,
+            Path(tmp_dir) / "repo",
+            head_sha=snapshot_target,
+            merge_base_sha=merge_base_sha,
+        )
         cmd = build_codex_review_cmd(
-            codex_bin=args.codex_bin,
-            uncommitted=True,
+            codex_bin=resolved_codex_bin,
+            base_ref="review-base" if base_mode else None,
+            commit=resolved_commit,
             model=args.model,
         )
-        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
-    else:
-        snapshot_target = resolved_commit or head_sha
-        with tempfile.TemporaryDirectory(prefix="codex-review-snapshot-") as tmp_dir:
-            snapshot_repo = prepare_clean_review_snapshot(
-                repo_root,
-                Path(tmp_dir) / "repo",
-                head_sha=snapshot_target,
-                merge_base_sha=merge_base_sha,
-            )
-            cmd = build_codex_review_cmd(
-                codex_bin=args.codex_bin,
-                base_ref="review-base" if base_mode else None,
-                commit=resolved_commit,
-                model=args.model,
-            )
-            proc = subprocess.run(
-                cmd, cwd=snapshot_repo, capture_output=True, text=True, check=False
-            )
+        proc = subprocess.run(cmd, cwd=snapshot_repo, capture_output=True, text=True, check=False)
 
     if proc.stdout:
         sys.stdout.write(proc.stdout)
@@ -369,13 +366,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     actual_model = extract_reviewer_model(proc.stderr, proc.stdout, requested_model=args.model)
     finding_counts = count_review_findings(review_text)
     summary = args.summary.strip() if args.summary else summarize_review_output(review_text)
-
-    if args.uncommitted:
-        sys.stderr.write(
-            "[local-review] Hinweis: `--uncommitted`-Review wird bewusst nicht als "
-            "Commit-Evidenz für `pr_link.py` gespeichert.\n"
-        )
-        return 0
 
     # Revalidiere Live-Repo-Zustand nach Review-Ende, um Race-Conditions auszuschließen
     _, _, _, post_head_sha, post_clean_tree = resolve_git_context(cwd=repo_root)

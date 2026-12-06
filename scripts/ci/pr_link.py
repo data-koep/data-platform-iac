@@ -126,7 +126,11 @@ def load_local_review_evidence(
 
 
 def _try_load_repo_local_review(
-    base_branch: str, *, cwd: str | None = None
+    base_branch: str,
+    *,
+    head_branch: str | None = None,
+    require_remote_head_sync: bool = False,
+    cwd: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Liest `.git/local-review.json` des aktuellen Repos ohne bestehende Git-Mocks zu brechen."""
     try:
@@ -153,6 +157,23 @@ def _try_load_repo_local_review(
         ).stdout.strip()
     except OSError, subprocess.CalledProcessError:
         return None, None
+
+    if require_remote_head_sync and head_branch:
+        remote_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{head_branch}"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+        if remote_sha != head_sha:
+            return (
+                None,
+                f"Hinweis: Lokaler HEAD (`{head_sha[:8]}`) weicht von "
+                f"`origin/{head_branch}` (`{remote_sha[:8] or 'nicht gepusht'}`) ab – "
+                "lokales Review erst nach `git push` automatisch in Compare-URL übernehmen.",
+            )
 
     base_dir = Path(cwd) if cwd else Path.cwd()
     git_dir = Path(raw_git_dir)
@@ -277,7 +298,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     risk_level, _ = rg.classify_paths(changed)
     cross_model_review = args.review_summary
     if cross_model_review is None:
-        cross_model_review, stale_note = _try_load_repo_local_review(args.base)
+        cross_model_review, stale_note = _try_load_repo_local_review(
+            args.base,
+            head_branch=branch,
+            require_remote_head_sync=not args.print_body,
+        )
         if stale_note:
             sys.stderr.write(stale_note + "\n")
     body = build_pr_body(

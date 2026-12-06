@@ -98,13 +98,6 @@ def test_build_codex_review_cmd_modes() -> None:
         "--commit",
         "abc1234",
     ]
-    assert lr.build_codex_review_cmd(uncommitted=True) == [
-        "codex",
-        "review",
-        "-c",
-        'sandbox_mode="read-only"',
-        "--uncommitted",
-    ]
 
 
 def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
@@ -140,6 +133,12 @@ def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
     caveat_summary = lr.summarize_review_output(caveat_only)
     assert "0 Blocker" not in caveat_summary
     assert "deployment always fails" in caveat_summary
+
+    # Regressionstest (P2): Zweizeiler mit sauberer erster Zeile + Caveat muss Caveat bewahren
+    two_line_caveat = "No issues found.\nHowever, the upgrade path was not reviewed."
+    two_line_summary = lr.summarize_review_output(two_line_caveat)
+    assert "0 Blocker" not in two_line_summary
+    assert "upgrade path was not reviewed" in two_line_summary
 
 
 def test_local_review_rejects_when_codex_not_logged_in_negative(
@@ -200,7 +199,9 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     )
     env_check_stub.chmod(env_check_stub.stat().st_mode | stat.S_IXUSR)
 
-    rc = lr.main(["--codex-bin", str(env_check_stub)])
+    # Relativer `--codex-bin`-Pfad muss trotz Temporär-Snapshot-Wechsel funktionieren
+    rel_codex_bin = "../codex-env-check"
+    rc = lr.main(["--codex-bin", rel_codex_bin])
     assert rc == 0
     capsys.readouterr()
 
@@ -231,6 +232,39 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     body = capsys.readouterr().out
     assert f"Codex CLI lokal (`{head_sha[:8]}`, `base:origin/main`, `gpt-5.4-codex`)" in body
     assert "keine Findings" in body
+
+    # 1a. Compare-URL ohne gepushtes `origin/<branch>` darf lokale Evidenz NICHT einbetten
+    rc_unpushed = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+        ]
+    )
+    assert rc_unpushed == 0
+    unpushed_cap = capsys.readouterr()
+    assert "Codex+CLI+lokal" not in unpushed_cap.out
+    assert "git push" in unpushed_cap.err
+
+    # Nach Push (`origin/<branch> == HEAD`) bettet Compare-URL die Evidenz ein
+    _git(feature_repo, "update-ref", "refs/remotes/origin/feat/codex-local-review", "HEAD")
+    rc_pushed = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+        ]
+    )
+    assert rc_pushed == 0
+    pushed_cap = capsys.readouterr()
+    assert "Codex+CLI+lokal" in pushed_cap.out
+    assert pushed_cap.err == ""
 
     # 1b. Regressionstest (P2): Abweichende Merge-Base (z. B. lokales main != origin/main)
     evidence_bad_mb, warning_bad_mb = pl.load_local_review_evidence(
