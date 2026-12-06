@@ -172,7 +172,7 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     head_sha = _git(feature_repo, "rev-parse", "HEAD")
     merge_base_sha = _git(feature_repo, "merge-base", "origin/main", "HEAD")
 
-    # 1. Sauberer --base-Lauf nutzt .env-freien Snapshot und schreibt .git/local-review.json
+    # 1. Sauberer --base-Lauf nutzt .env-freien Snapshot, filtert Export-Secrets & ignoriert GIT_DIR
     (feature_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
     _git(feature_repo, "add", ".gitignore")
     _git(feature_repo, "commit", "-qm", "ignore .env")
@@ -180,7 +180,7 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     head_sha = _git(feature_repo, "rev-parse", "HEAD")
     merge_base_sha = _git(feature_repo, "merge-base", "origin/main", "HEAD")
 
-    # Stub prüft zusätzlich, dass `.env` im Snapshot-Workspace NICHT existiert
+    # Stub prüft: kein `.env` im Snapshot, keine exportierten Deployment-Secrets, kein `GIT_DIR`
     env_check_stub = tmp_path / "codex-env-check"
     env_check_stub.write_text(
         "#!/usr/bin/env bash\n"
@@ -193,17 +193,32 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
         '  printf "LEAKED_ENV_IN_SNAPSHOT\\n" >&2\n'
         "  exit 99\n"
         "fi\n"
+        'if [[ -n "${INKASSO_ADMIN_PASSWORD:-}" || -n "${GIT_DIR:-}" ]]; then\n'
+        '  printf "LEAKED_ENV_VAR\\n" >&2\n'
+        "  exit 98\n"
+        "fi\n"
         'printf "Alles geprüft – keine Findings im Diff.\\n"\n'
         'printf "OpenAI Codex v0.114.0\\nmodel: gpt-5.4-codex\\n" >&2\n',
         encoding="utf-8",
     )
     env_check_stub.chmod(env_check_stub.stat().st_mode | stat.S_IXUSR)
 
-    # Relativer `--codex-bin`-Pfad muss trotz Temporär-Snapshot-Wechsel funktionieren
+    # Relativer `--codex-bin`-Pfad + gesetztes `GIT_DIR` + exportiertes Dummy-Secret
+    monkeypatch.setenv("GIT_DIR", str(feature_repo / ".git"))
+    monkeypatch.setenv("INKASSO_ADMIN_PASSWORD", "test_synthetic_exported_secret_1234")
     rel_codex_bin = "../codex-env-check"
     rc = lr.main(["--codex-bin", rel_codex_bin])
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("INKASSO_ADMIN_PASSWORD", raising=False)
     assert rc == 0
     capsys.readouterr()
+
+    # Quell-Repo Remote & HEAD dürfen durch GIT_DIR nicht mutiert worden sein
+    assert (
+        _git(feature_repo, "remote", "get-url", "origin")
+        == "git@github.com:data-koep/data-platform-iac.git"
+    )
+    assert _git(feature_repo, "rev-parse", "HEAD") == head_sha
 
     state_file = feature_repo / ".git" / lr.REVIEW_STATE_FILENAME
     assert state_file.is_file()
@@ -233,7 +248,8 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     assert f"Codex CLI lokal (`{head_sha[:8]}`, `base:origin/main`, `gpt-5.4-codex`)" in body
     assert "keine Findings" in body
 
-    # 1a. Compare-URL ohne gepushtes `origin/<branch>` darf lokale Evidenz NICHT einbetten
+    # 1a. Compare-URL ohne verifizierbares Remote-Ref darf lokale Evidenz NICHT einbetten
+    monkeypatch.setattr(pl, "_query_remote_ref_sha", lambda _ref, *, cwd=None: None)
     rc_unpushed = pl.main(
         [
             "--title",
@@ -249,8 +265,34 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     assert "Codex+CLI+lokal" not in unpushed_cap.out
     assert "git push" in unpushed_cap.err
 
-    # Nach Push (`origin/<branch> == HEAD`) bettet Compare-URL die Evidenz ein
-    _git(feature_repo, "update-ref", "refs/remotes/origin/feat/codex-local-review", "HEAD")
+    # 1b. Wenn Live-Remote-Base (`main`) vorangeschritten ist -> Warnung statt stiller Übernahme
+    monkeypatch.setattr(
+        pl,
+        "_query_remote_ref_sha",
+        lambda ref, *, cwd=None: head_sha if ref == "feat/codex-local-review" else "f" * 40,
+    )
+    rc_stale_base = pl.main(
+        [
+            "--title",
+            "chore: local review",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> 100 passed",
+        ]
+    )
+    assert rc_stale_base == 0
+    stale_base_cap = capsys.readouterr()
+    assert "Codex+CLI+lokal" not in stale_base_cap.out
+    assert "git fetch" in stale_base_cap.err
+
+    # 1c. Wenn Live-Remote-Head UND Live-Remote-Base synchron sind -> Compare-URL bettet Evidenz ein
+    base_sha = _git(feature_repo, "rev-parse", "origin/main")
+    monkeypatch.setattr(
+        pl,
+        "_query_remote_ref_sha",
+        lambda ref, *, cwd=None: head_sha if ref == "feat/codex-local-review" else base_sha,
+    )
     rc_pushed = pl.main(
         [
             "--title",
@@ -265,6 +307,10 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     pushed_cap = capsys.readouterr()
     assert "Codex+CLI+lokal" in pushed_cap.out
     assert pushed_cap.err == ""
+
+    # 1d. Regressionstest (P2): Issue-Closing-Keywords im Review-Text werden neutralisiert
+    assert "Closes #17" not in pl.neutralize_issue_closing_keywords("Fix Closes #17 und fixes: #3")
+    assert "fixes: #3" not in pl.neutralize_issue_closing_keywords("Fix Closes #17 und fixes: #3")
 
     # 1b. Regressionstest (P2): Abweichende Merge-Base (z. B. lokales main != origin/main)
     evidence_bad_mb, warning_bad_mb = pl.load_local_review_evidence(

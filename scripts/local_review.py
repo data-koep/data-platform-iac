@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -94,6 +95,59 @@ def resolve_codex_bin(codex_bin: str = "codex") -> str | None:
     return str(Path(found).resolve()) if found else None
 
 
+_GIT_REPO_OVERRIDE_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_SUPER_PREFIX",
+    }
+)
+_CODEX_ENV_ALLOW_EXACT = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+_CODEX_ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "CODEX_", "OPENAI_", "SNAP")
+
+
+def _snapshot_git_env() -> dict[str, str]:
+    """Entfernt `GIT_DIR`-Overrides, damit Snapshot-Befehle nie das Quell-Repo treffen."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_REPO_OVERRIDE_VARS}
+
+
+def _codex_subprocess_env() -> dict[str, str]:
+    """Allowlist-Umgebung für `codex`: behält Auth/System, filtert Deployment-Secrets & `GIT_*`."""
+    clean_env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        if key in _GIT_REPO_OVERRIDE_VARS:
+            continue
+        if key in _CODEX_ENV_ALLOW_EXACT or key.startswith(_CODEX_ENV_ALLOW_PREFIXES):
+            clean_env[key] = val
+    return clean_env
+
+
 def prepare_clean_review_snapshot(
     repo_root: Path,
     snapshot_dir: Path,
@@ -102,6 +156,7 @@ def prepare_clean_review_snapshot(
     merge_base_sha: str | None = None,
 ) -> Path:
     """Klont nur committete Git-Objekte in ein `.env`-freies, unveränderliches Snapshot-Repo."""
+    git_env = _snapshot_git_env()
     subprocess.run(
         [
             "git",
@@ -112,6 +167,7 @@ def prepare_clean_review_snapshot(
             str(repo_root),
             str(snapshot_dir),
         ],
+        env=git_env,
         capture_output=True,
         text=True,
         check=True,
@@ -119,6 +175,7 @@ def prepare_clean_review_snapshot(
     subprocess.run(
         ["git", "remote", "remove", "origin"],
         cwd=snapshot_dir,
+        env=git_env,
         capture_output=True,
         text=True,
         check=True,
@@ -126,6 +183,7 @@ def prepare_clean_review_snapshot(
     subprocess.run(
         ["git", "checkout", "--quiet", "--detach", head_sha],
         cwd=snapshot_dir,
+        env=git_env,
         capture_output=True,
         text=True,
         check=True,
@@ -134,6 +192,7 @@ def prepare_clean_review_snapshot(
         subprocess.run(
             ["git", "branch", "--force", "review-base", merge_base_sha],
             cwd=snapshot_dir,
+            env=git_env,
             capture_output=True,
             text=True,
             check=True,
@@ -175,6 +234,7 @@ def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str, str | None]:
         )
     proc = subprocess.run(
         [resolved, "login", "status"],
+        env=_codex_subprocess_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -345,7 +405,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             commit=resolved_commit,
             model=args.model,
         )
-        proc = subprocess.run(cmd, cwd=snapshot_repo, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            cwd=snapshot_repo,
+            env=_codex_subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
     if proc.stdout:
         sys.stdout.write(proc.stdout)

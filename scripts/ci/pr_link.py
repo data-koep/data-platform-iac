@@ -25,6 +25,7 @@ _GITHUB_REMOTE_RE = re.compile(
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _LOCAL_REVIEW_STATE_FILE = "local-review.json"
+_CLOSING_DIRECTIVE_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)#(\d+)\b")
 _VM103_DEPLOY_PREFIXES: tuple[str, ...] = ("ansible/", "stacks/", "dbt/", "dagu/")
 _VM103_DEPLOY_BASENAME_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),
@@ -58,6 +59,30 @@ def learning_logs_updated(changed_files: Sequence[str]) -> bool:
     """Prüft deterministisch, ob sowohl learning-log.md als auch harness-log.csv im Diff liegen."""
     normalized = {rg.normalize_path(p) for p in changed_files}
     return _LEARNING_LOG_FILES.issubset(normalized)
+
+
+def neutralize_issue_closing_keywords(text: str) -> str:
+    """Verhindert, dass importierter Review-Text auf GitHub versehentlich Issues schließt."""
+    return _CLOSING_DIRECTIVE_RE.sub(r"\1\2Nr. \3", text)
+
+
+def _query_remote_ref_sha(ref_name: str, *, cwd: str | None = None) -> str | None:
+    """Fragt den aktuellen Commit-SHA einer Branch-Ref live von `origin` ab."""
+    proc = subprocess.run(
+        ["git", "ls-remote", "--heads", "origin", ref_name],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    expected_ref = f"refs/heads/{ref_name}"
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[1].strip() == expected_ref:
+            return parts[0].strip()
+    return None
 
 
 def load_local_review_evidence(
@@ -116,11 +141,11 @@ def load_local_review_evidence(
             "– nicht automatisch übernommen.",
         )
 
-    summary = str(data.get("summary", "")).strip()
+    summary = neutralize_issue_closing_keywords(str(data.get("summary", "")).strip())
     if not summary:
         return None, "Hinweis: Lokales Review enthält keine Zusammenfassung – ignoriert."
 
-    model = str(data.get("model") or "").strip()
+    model = neutralize_issue_closing_keywords(str(data.get("model") or "").strip())
     model_part = f", `{model}`" if model else ""
     return f"Codex CLI lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
 
@@ -148,6 +173,13 @@ def _try_load_repo_local_review(
             text=True,
             check=True,
         ).stdout.strip()
+        base_tracking_sha = subprocess.run(
+            ["git", "rev-parse", f"origin/{base_branch}"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
         merge_base = subprocess.run(
             ["git", "merge-base", f"origin/{base_branch}", "HEAD"],
             cwd=cwd,
@@ -158,27 +190,32 @@ def _try_load_repo_local_review(
     except OSError, subprocess.CalledProcessError:
         return None, None
 
-    if require_remote_head_sync and head_branch:
-        remote_proc = subprocess.run(
-            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{head_branch}"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
-        if remote_sha != head_sha:
-            return (
-                None,
-                f"Hinweis: Lokaler HEAD (`{head_sha[:8]}`) weicht von "
-                f"`origin/{head_branch}` (`{remote_sha[:8] or 'nicht gepusht'}`) ab – "
-                "lokales Review erst nach `git push` automatisch in Compare-URL übernehmen.",
-            )
-
     base_dir = Path(cwd) if cwd else Path.cwd()
     git_dir = Path(raw_git_dir)
     if not git_dir.is_absolute():
         git_dir = (base_dir / git_dir).resolve()
+
+    if not (git_dir / _LOCAL_REVIEW_STATE_FILE).is_file():
+        return None, None
+
+    if require_remote_head_sync and head_branch:
+        live_head = _query_remote_ref_sha(head_branch, cwd=cwd)
+        live_base = _query_remote_ref_sha(base_branch, cwd=cwd)
+        if live_head != head_sha:
+            return (
+                None,
+                f"Hinweis: Lokaler HEAD (`{head_sha[:8]}`) stimmt nicht mit Remote "
+                f"`origin/{head_branch}` (`{(live_head or 'nicht gepusht')[:8]}`) überein – "
+                "lokales Review erst nach `git push` automatisch in Compare-URL übernehmen.",
+            )
+        if live_base != base_tracking_sha:
+            return (
+                None,
+                f"Hinweis: Lokales `origin/{base_branch}` (`{base_tracking_sha[:8]}`) weicht "
+                f"vom Live-Remote (`{(live_base or 'unbekannt')[:8]}`) ab – bitte `git fetch` "
+                "ausführen und Review gegen aktuellen Basis-Stand prüfen.",
+            )
+
     return load_local_review_evidence(
         git_dir,
         head_sha=head_sha,
@@ -211,7 +248,7 @@ def build_pr_body(
         "`docs/harness-log.csv` (noch nicht im Diff)\n"
     )
     review_line = (
-        cross_model_review.strip()
+        neutralize_issue_closing_keywords(cross_model_review.strip())
         if cross_model_review and cross_model_review.strip()
         else "Wird bei `HIGH`/`CRITICAL` automatisch als PR-Kommentar "
         "erstellt (oder per lokalem `scripts/local_review.py` / frischem Chat ergänzt)."

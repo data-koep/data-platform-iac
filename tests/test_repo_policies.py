@@ -597,7 +597,7 @@ def _resolve_simple_var(value: Any, defaults: dict[str, Any]) -> Any:
     return value
 
 
-_PINNED_DIGEST_RE = re.compile(r"^(?:sha256|sha512):[0-9a-f]{64,128}$", re.IGNORECASE)
+_PINNED_DIGEST_RE = re.compile(r"^(?:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$", re.IGNORECASE)
 _INLINE_JINJA_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
 
@@ -639,18 +639,22 @@ def find_unguarded_ansible_handlers(roles_root: Path) -> list[str]:
             data = yaml.safe_load(handler_file.read_text(encoding="utf-8"))
             for task in _iter_ansible_tasks(data):
                 name = str(task.get("name", "<unnamed>"))
+                is_service_or_cmd = False
                 needs_guard = False
                 for mod in _COMMAND_MODULES:
                     if mod in task:
+                        is_service_or_cmd = True
                         needs_guard = True
                 for mod in _SERVICE_MODULES:
-                    mod_args = task.get(mod)
-                    if isinstance(mod_args, dict) and str(mod_args.get("state", "")) in {
-                        "started",
-                        "restarted",
-                    }:
-                        needs_guard = True
-                if not needs_guard:
+                    if mod in task:
+                        is_service_or_cmd = True
+                        mod_args = task.get(mod)
+                        if isinstance(mod_args, dict) and str(mod_args.get("state", "")) in {
+                            "started",
+                            "restarted",
+                        }:
+                            needs_guard = True
+                if not is_service_or_cmd:
                     continue
                 if task.get("check_mode") is False:
                     violations.append(
@@ -658,7 +662,7 @@ def find_unguarded_ansible_handlers(roles_root: Path) -> list[str]:
                         "Handler darf `check_mode: false` nicht erzwingen"
                     )
                     continue
-                if not _when_excludes_check_mode(task, allow_stat_exists_or=True):
+                if needs_guard and not _when_excludes_check_mode(task, allow_stat_exists_or=True):
                     violations.append(
                         f"{handler_file.as_posix()} [{name}]: "
                         "Handler braucht `not ansible_check_mode`-Guard"
@@ -738,6 +742,10 @@ def find_unpinned_get_url_tasks(ansible_root: Path) -> list[str]:
     if not ansible_root.is_dir():
         return violations
     yaml_files: list[Path] = []
+    for entry_pb in ("site.yml", "site.yaml"):
+        candidate = ansible_root / entry_pb
+        if candidate.is_file():
+            yaml_files.append(candidate)
     for sub in ("roles", "playbooks"):
         yaml_files.extend(_iter_yaml_files(ansible_root / sub, recursive=True))
 
@@ -808,10 +816,15 @@ def test_ansible_handlers_have_check_mode_guards_and_negative(tmp_path: Path) ->
         "    name: demo\n"
         "    state: restarted\n"
         "  when: not ansible_check_mode or (demo_bin.stat.exists | default(false))\n"
+        "  check_mode: false\n"
+        "- name: Reload ssh forces real execution in check mode\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: ssh\n"
+        "    state: reloaded\n"
         "  check_mode: false\n",
         encoding="utf-8",
     )
-    assert len(find_unguarded_ansible_handlers(tmp_path)) == 4
+    assert len(find_unguarded_ansible_handlers(tmp_path)) == 5
 
 
 def test_ansible_roles_use_numeric_uid_for_self_created_users_and_negative(tmp_path: Path) -> None:
@@ -878,7 +891,28 @@ def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None
         "  ansible.builtin.get_url:\n"
         "    url: https://example.invalid/key3.gpg\n"
         "    dest: /etc/apt/keyrings/demo3.gpg\n"
-        "    checksum: sha256:https://example.invalid/SHA256SUMS\n",
+        "    checksum: sha256:https://example.invalid/SHA256SUMS\n"
+        "- name: Overlong sha256 digest\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key4.gpg\n"
+        "    dest: /etc/apt/keyrings/demo4.gpg\n"
+        f"    checksum: sha256:{'a' * 65}\n"
+        "- name: Truncated sha512 digest\n"
+        "  ansible.builtin.get_url:\n"
+        "    url: https://example.invalid/key5.gpg\n"
+        "    dest: /etc/apt/keyrings/demo5.gpg\n"
+        f"    checksum: sha512:{'b' * 64}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "site.yml").write_text(
+        "---\n"
+        "- name: Entry playbook with unpinned pre_task\n"
+        "  hosts: localhost\n"
+        "  pre_tasks:\n"
+        "    - name: Unpinned site.yml download\n"
+        "      ansible.builtin.get_url:\n"
+        "        url: https://example.invalid/site.gpg\n"
+        "        dest: /etc/apt/keyrings/site.gpg\n",
         encoding="utf-8",
     )
     bad_post_play = tmp_path / "playbooks" / "post_only.yaml"
@@ -894,4 +928,4 @@ def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None
         "        dest: /etc/apt/keyrings/post.gpg\n",
         encoding="utf-8",
     )
-    assert len(find_unpinned_get_url_tasks(tmp_path)) == 4
+    assert len(find_unpinned_get_url_tasks(tmp_path)) == 7
