@@ -87,7 +87,7 @@ def collect_filtered_diff(
     if not included:
         return "(Nur Lockfile-/Metadaten-Änderungen im Diff.)", False
 
-    pathspecs = [f":(top){p}" for p in included]
+    pathspecs = [f":(top,literal){p}" for p in included]
     raw_diff = _git_output(
         [
             "-c",

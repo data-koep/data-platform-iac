@@ -321,7 +321,7 @@ def evaluate_pr(
 
 
 def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
-    """Liefert alle geänderten Repo-Pfade unverändert (--no-renames, --no-relative, NUL)."""
+    """Liefert alle geänderten Repo-Pfade unverändert (--no-renames, --no-relative, NUL-Bytes)."""
     proc = subprocess.run(
         [
             "git",
@@ -334,10 +334,9 @@ def git_changed_files(base_ref: str, *, cwd: str | None = None) -> list[str]:
         ],
         cwd=cwd,
         capture_output=True,
-        text=True,
         check=True,
     )
-    return [path for path in proc.stdout.split("\0") if path]
+    return [os.fsdecode(path) for path in proc.stdout.split(b"\0") if path]
 
 
 def format_summary(result: GateResult) -> str:

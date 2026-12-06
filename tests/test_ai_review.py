@@ -578,6 +578,32 @@ def test_ai_review_cli_includes_umlaut_diff_and_retains_concrete_finding(
     assert rg.has_current_ai_review(body, head_sha)
 
 
+@pytest.mark.parametrize(
+    ("rel_path", "marker_line"),
+    [
+        ("uv.lock*", "glob_marker: true\n"),
+        ("ansible/roles/demo/line\rbreak.yml", "cr_marker: true\n"),
+    ],
+)
+def test_git_paths_with_globs_and_carriage_returns_stay_literal_in_diff(
+    review_repo: Path, rel_path: str, marker_line: str
+) -> None:
+    (review_repo / "uv.lock").write_text("LOCKFILE_EXCLUDED_TOKEN\n", encoding="utf-8")
+    target = review_repo / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(marker_line, encoding="utf-8")
+    _git(review_repo, "add", ".")
+    _git(review_repo, "commit", "-qm", "add special filename and lockfile")
+
+    changed = rg.git_changed_files("main", cwd=str(review_repo))
+    assert rel_path in changed
+
+    diff_text, truncated = ar.collect_filtered_diff("main", cwd=str(review_repo))
+    assert truncated is False
+    assert marker_line.strip() in diff_text
+    assert "LOCKFILE_EXCLUDED_TOKEN" not in diff_text
+
+
 def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
     assert pl.learning_logs_updated(["docs/learning-log.md", "docs/harness-log.csv"]) is True
     assert pl.learning_logs_updated(["docs/learning-log.md"]) is False
