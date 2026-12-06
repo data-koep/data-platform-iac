@@ -26,7 +26,8 @@ dagu_admin_logs_dir: "{{ dagu_log_dir }}/admin"
 dagu_systemd_unit_path: /etc/systemd/system/dagu.service
 dagu_sudoers_path: /etc/sudoers.d/dagu-inkasso
 dagu_wrapper_dir: /usr/local/sbin
-dagu_tick_lock_file: /run/lock/inkasso-run-tick.lock
+dagu_lock_dir: /var/lib/inkasso-locks
+dagu_tick_lock_file: "{{ dagu_lock_dir }}/inkasso-run-tick.lock"
 dagu_dags_src: "{{ playbook_dir }}/../dagu"
 dagu_visudo_cmd: "/usr/sbin/visudo -cf %s"
 dagu_manage_user: true

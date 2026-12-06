@@ -17,7 +17,9 @@ UMask=0027
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
-ReadWritePaths={{ dagu_state_dir }} {{ dagu_log_dir }}
+# dagu_lock_dir ist root:root 0700 (fuer dagu-User nicht les-/schreibbar), aber unter
+# ProtectSystem=strict fuer den sudo-aufgerufenen inkasso-run-tick-Lock beschreibbar.
+ReadWritePaths={{ dagu_state_dir }} {{ dagu_log_dir }} {{ dagu_lock_dir }}
 # Bewusst false: Linux-Kernel PR_SET_NO_NEW_PRIVS blockiert setuid sudo fuer
 # die argumentfreien Job-Wrapper (sudoers-Allowlist statt docker-Gruppe).
 NoNewPrivileges=false

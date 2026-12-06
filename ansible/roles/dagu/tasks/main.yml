@@ -70,6 +70,14 @@
     group: "{{ dagu_root_group }}"
     mode: "0750"
 
+- name: Root-only Lock-Verzeichnis fuer Job-Wrapper anlegen
+  ansible.builtin.file:
+    path: "{{ dagu_lock_dir }}"
+    state: directory
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0700"
+
 # ----- 3. Gepinnte Dagu-Binary-Installation (idempotent & Check-Mode-sicher) -----
 - name: Pruefen ob Dagu-Binary bereits installiert ist
   ansible.builtin.stat:

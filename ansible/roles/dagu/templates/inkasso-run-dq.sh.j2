@@ -7,6 +7,8 @@ if [[ $# -ne 0 ]]; then
   exit 2
 fi
 
+export DOCKER_CONFIG="/tmp/.docker"
+
 exec docker run --rm \
   --user 1000:1000 \
   --read-only \

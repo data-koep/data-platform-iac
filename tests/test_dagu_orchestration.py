@@ -427,7 +427,11 @@ def check_systemd_unit_hardening(
     unit_text: str,
     rel_path: str = "dagu.service",
     *,
-    allowed_rw_prefixes: tuple[str, ...] = ("/var/lib/dagu", "/var/log/dagu"),
+    allowed_rw_prefixes: tuple[str, ...] = (
+        "/var/lib/dagu",
+        "/var/log/dagu",
+        "/var/lib/inkasso-locks",
+    ),
 ) -> list[str]:
     """Prueft systemd-Hardening inkl. `NoNewPrivileges=false` ohne SUID-blockierende Direktiven."""
     errors: list[str] = []
@@ -1159,10 +1163,60 @@ def test_ansible_role_service_user_not_in_docker() -> None:
     assert not errors, "dagu-User-Policy-Verstoesse:\n" + "\n".join(errors)
 
 
+def check_tick_lock_writable_under_protect_system(
+    unit_text: str,
+    tick_script_text: str,
+    *,
+    dagu_rw_prefixes: tuple[str, ...] = ("/var/lib/dagu", "/var/log/dagu"),
+) -> list[str]:
+    """Prueft, dass der Wrapper-Lock-Pfad unter `ProtectSystem=strict` beschreibbar ist."""
+    errors: list[str] = []
+    directives = _parse_systemd_directives(unit_text)
+    rw_paths = [
+        p.rstrip("/") or "/"
+        for entry in directives.get("ReadWritePaths", [])
+        for p in entry.split()
+        if p
+    ]
+    match = re.search(r'(?m)^LOCK_FILE="([^"]+)"\s*$', tick_script_text)
+    if not match:
+        errors.append('inkasso-run-tick: `LOCK_FILE="..."` Deklaration fehlt')
+        return errors
+    lock_file = Path(match.group(1))
+    lock_parent = lock_file.parent.as_posix().rstrip("/") or "/"
+    if not any(lock_parent == rw or lock_parent.startswith(rw + "/") for rw in rw_paths):
+        errors.append(
+            f"Lock-Pfad `{lock_file}` liegt nicht in `ReadWritePaths` ({rw_paths}) "
+            "und scheitert unter `ProtectSystem=strict` mit Read-only file system"
+        )
+    if any(lock_parent == pref or lock_parent.startswith(pref + "/") for pref in dagu_rw_prefixes):
+        errors.append(
+            f"Root-Lock-Pfad `{lock_file}` darf nicht im `dagu`-beschreibbaren Verzeichnis "
+            f"{dagu_rw_prefixes} liegen"
+        )
+    return errors
+
+
 def test_ansible_role_systemd_unit_hardening() -> None:
     rendered = _render_role_template(DAGU_ROLE_DIR, "dagu.service.j2")
     errors = check_systemd_unit_hardening(rendered, "ansible/roles/dagu/templates/dagu.service.j2")
     assert not errors, "systemd-Hardening-Verstoesse:\n" + "\n".join(errors)
+
+
+def test_tick_lock_writable_under_protect_system_positive_and_negative() -> None:
+    unit_rendered = _render_role_template(DAGU_ROLE_DIR, "dagu.service.j2")
+    tick_rendered = _render_role_template(DAGU_ROLE_DIR, "inkasso-run-tick.sh.j2")
+    errors = check_tick_lock_writable_under_protect_system(unit_rendered, tick_rendered)
+    assert not errors, "Lock-/ProtectSystem-Konflikt:\n" + "\n".join(errors)
+
+    # Negativtest 1: /run/lock nicht in ReadWritePaths
+    bad_readonly_unit = "ReadWritePaths=/var/lib/dagu /var/log/dagu\n"
+    bad_readonly_tick = 'LOCK_FILE="/run/lock/inkasso-run-tick.lock"\n'
+    assert check_tick_lock_writable_under_protect_system(bad_readonly_unit, bad_readonly_tick)
+
+    # Negativtest 2: Root-Lock im dagu-User-beschreibbaren Verzeichnis
+    bad_dagu_owned_tick = 'LOCK_FILE="/var/lib/dagu/inkasso-run-tick.lock"\n'
+    assert check_tick_lock_writable_under_protect_system(bad_readonly_unit, bad_dagu_owned_tick)
 
 
 def test_ansible_role_bind_address_and_config_hardening() -> None:
@@ -1210,6 +1264,7 @@ def _run_role_check_mode(
     state_dir = root_dir / "var_lib_dagu"
     log_dir = root_dir / "var_log_dagu"
     cache_dir = root_dir / "var_cache_dagu"
+    lock_dir = root_dir / "var_lib_inkasso_locks"
     systemd_dir = root_dir / "etc_systemd_system"
     sudoers_dir = root_dir / "etc_sudoers_d"
     wrapper_dir = root_dir / "usr_local_sbin"
@@ -1219,7 +1274,7 @@ def _run_role_check_mode(
         pre_dir.mkdir(parents=True, exist_ok=True)
 
     if precreate_upgrade_files:
-        for d in (config_dir, dags_dir, state_dir, log_dir, cache_dir):
+        for d in (config_dir, dags_dir, state_dir, log_dir, cache_dir, lock_dir):
             d.mkdir(parents=True, exist_ok=True)
         (config_dir / "config.yaml").write_text("# old config\n", encoding="utf-8")
         (systemd_dir / "dagu.service").write_text("# old unit\n", encoding="utf-8")
@@ -1251,6 +1306,7 @@ def _run_role_check_mode(
         "dagu_systemd_unit_path": str(systemd_dir / "dagu.service"),
         "dagu_sudoers_path": str(sudoers_dir / "dagu-inkasso"),
         "dagu_wrapper_dir": str(wrapper_dir),
+        "dagu_lock_dir": str(lock_dir),
         "dagu_dags_src": str(DAGS_DIR),
         "dagu_visudo_cmd": f"{_visudo_bin()} -cf %s",
         "dagu_manage_user": False,
