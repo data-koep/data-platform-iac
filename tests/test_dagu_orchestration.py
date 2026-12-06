@@ -663,6 +663,7 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
     """Prueft, dass die Rolle einen Tailnet-only HTTPS-Proxy via `tailscale serve` verwaltet."""
     errors: list[str] = []
     defaults = _load_role_defaults(role_dir)
+    ctx = _resolve_role_context(role_dir)
     if defaults.get("dagu_tailscale_serve_enabled") is not True:
         errors.append("defaults: `dagu_tailscale_serve_enabled: true` erforderlich (Issue #4)")
     https_port = defaults.get("dagu_tailscale_serve_https_port")
@@ -670,8 +671,15 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
         errors.append(f"defaults: `dagu_tailscale_serve_https_port` ungueltig ({https_port!r})")
 
     found_serve_cmd = False
+    found_flush_before_serve = False
+    seen_serve_section = False
     for tf, task in _load_role_tasks(role_dir):
         task_name = str(task.get("name", "<unnamed>"))
+        if (
+            task.get("ansible.builtin.meta") == "flush_handlers"
+            or task.get("meta") == "flush_handlers"
+        ) and not seen_serve_section:
+            found_flush_before_serve = True
         for mod in ("ansible.builtin.command", "command", "ansible.builtin.shell", "shell"):
             args = task.get(mod)
             if not isinstance(args, dict):
@@ -679,19 +687,17 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
             argv = args.get("argv")
             if not isinstance(argv, list):
                 continue
-            tokens = [str(tok) for tok in argv]
-            if (
-                len(tokens) >= 2
-                and tokens[0] == "tailscale"
-                and tokens[1] == "funnel"
-                and "off" not in tokens
-            ):
+            tokens = [str(_resolve_value(tok, ctx)).strip() for tok in argv]
+            is_tailscale = bool(tokens) and Path(tokens[0]).name == "tailscale"
+            if is_tailscale and len(tokens) >= 2 and tokens[1] in {"serve", "funnel"}:
+                seen_serve_section = True
+            if is_tailscale and len(tokens) >= 2 and tokens[1] == "funnel" and "off" not in tokens:
                 errors.append(
                     f"{tf.name} [{task_name}]: `tailscale funnel` (Public-Internet) verboten"
                 )
             if (
-                len(tokens) >= 3
-                and tokens[0] == "tailscale"
+                is_tailscale
+                and len(tokens) >= 3
                 and tokens[1] == "serve"
                 and "--bg" in tokens
                 and any(tok.startswith("--https=") for tok in tokens)
@@ -700,6 +706,10 @@ def check_tailscale_https_serve_policy(role_dir: Path) -> list[str]:
     if not found_serve_cmd:
         errors.append(
             "tasks: `tailscale serve --bg --https=...` fuer Tailnet-only HTTPS fehlt (Issue #4)"
+        )
+    if not found_flush_before_serve:
+        errors.append(
+            "tasks: `ansible.builtin.meta: flush_handlers` vor Tailscale-Serve erforderlich"
         )
     return errors
 
@@ -774,9 +784,12 @@ def check_dagu_dag_policy(dag_text: str, rel_path: str) -> list[str]:
     if "continue_on" in data:
         errors.append(f"{rel_path}: Top-Level `continue_on` verboten (Fail-Fast erforderlich)")
 
-    schedule = str(data.get("schedule", "")).strip()
-    if not is_valid_five_field_cron(schedule):
-        errors.append(f"{rel_path}: Ungueltige 5-Feld-Cron-Expression: `{schedule}`")
+    if "schedule" in data:
+        schedule = str(data.get("schedule", "")).strip()
+        if not is_valid_five_field_cron(schedule):
+            errors.append(f"{rel_path}: Ungueltige 5-Feld-Cron-Expression: `{schedule}`")
+    elif "smoke" not in name.lower():
+        errors.append(f"{rel_path}: Nicht-Smoke-DAG braucht eine 5-Feld-Cron-`schedule`")
 
     if data.get("queue") != "inkasso":
         errors.append(f"{rel_path}: `queue: inkasso` erforderlich ({data.get('queue')!r})")
@@ -815,23 +828,32 @@ def check_dagu_dag_policy(dag_text: str, rel_path: str) -> list[str]:
         if cmd not in ALLOWED_DAG_STEP_COMMANDS:
             errors.append(f"{rel_path} [{step_name}]: Nicht-allowlistetes Kommando `{cmd}`")
 
-    if "inkasso-tick" not in step_map:
-        errors.append(f"{rel_path}: Pflicht-Step `inkasso-tick` fehlt")
-    if "inkasso-dq" not in step_map:
-        errors.append(f"{rel_path}: Pflicht-Step `inkasso-dq` fehlt")
-    else:
-        raw_deps = step_map["inkasso-dq"].get("depends")
-        deps: list[str]
-        if isinstance(raw_deps, str):
-            deps = [raw_deps.strip()]
-        elif isinstance(raw_deps, list):
-            deps = [str(d).strip() for d in raw_deps]
-        else:
-            deps = []
-        if "inkasso-tick" not in deps:
+    if "smoke" in name.lower():
+        if "schedule" in data:
+            errors.append(f"{rel_path}: Read-Only-Smoke-DAG soll manuell (ohne `schedule`) bleiben")
+        if set(step_map.keys()) != {"inkasso-dq"}:
             errors.append(
-                f"{rel_path} [inkasso-dq]: Explizite Abhaengigkeit `depends: [inkasso-tick]` fehlt"
+                f"{rel_path}: Smoke-DAG darf ausschliesslich `inkasso-dq` (read-only) enthalten"
             )
+    else:
+        if "inkasso-tick" not in step_map:
+            errors.append(f"{rel_path}: Pflicht-Step `inkasso-tick` fehlt")
+        if "inkasso-dq" not in step_map:
+            errors.append(f"{rel_path}: Pflicht-Step `inkasso-dq` fehlt")
+        else:
+            raw_deps = step_map["inkasso-dq"].get("depends")
+            deps: list[str]
+            if isinstance(raw_deps, str):
+                deps = [raw_deps.strip()]
+            elif isinstance(raw_deps, list):
+                deps = [str(d).strip() for d in raw_deps]
+            else:
+                deps = []
+            if "inkasso-tick" not in deps:
+                errors.append(
+                    f"{rel_path} [inkasso-dq]: Explizite Abhaengigkeit "
+                    "`depends: [inkasso-tick]` fehlt"
+                )
 
     return errors
 
@@ -1287,7 +1309,11 @@ def test_wrapper_script_policy_positive_and_negative(tmp_path: Path) -> None:
 
 def test_repo_dag_files_meet_policy() -> None:
     dag_files = sorted([*DAGS_DIR.glob("*.yaml"), *DAGS_DIR.glob("*.yml")])
-    assert dag_files, "Mindestens ein DAG unter dagu/ erwartet"
+    dag_names = {p.name for p in dag_files}
+    assert "inkasso-daily.yaml" in dag_names, "Geplanter Tages-DAG `inkasso-daily.yaml` fehlt"
+    assert "inkasso-dq-smoke.yaml" in dag_names, (
+        "Standalone Read-Only-Smoke-DAG `inkasso-dq-smoke.yaml` fehlt (Issue #4)"
+    )
     errors: list[str] = []
     for path in dag_files:
         rel = path.relative_to(REPO_ROOT).as_posix()
@@ -1658,3 +1684,119 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert prune_apply.returncode == 0, prune_apply.stdout + prune_apply.stderr
     assert not stale_dag.exists(), "Verwaister # MANAGED BY ANSIBLE DAG wurde nicht entfernt"
     assert manual_file.exists(), "Unbeteiligte nicht-verwaltete Datei darf nicht geloescht werden"
+
+    # 5. Binary-Permission-Drift bei identischem Digest (0644 statt 0755)
+    fake_bin.chmod(0o644)
+    perm_check = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "--check", "--diff", "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert perm_check.returncode == 0, perm_check.stdout + perm_check.stderr
+    assert "changed=1" in perm_check.stdout, (
+        f"Binary-Rechte-Drift (0644) im Check-Mode nicht erkannt:\n{perm_check.stdout}"
+    )
+    perm_apply = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(base_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert perm_apply.returncode == 0, perm_apply.stdout + perm_apply.stderr
+    assert (fake_bin.stat().st_mode & 0o777) == 0o755
+
+    # 6. Loopback-only Bind-Assertion weist konkrete Nicht-Loopback-IP (z. B. Tailscale-IP) ab
+    bad_bind_extra = {**base_extra, "dagu_bind_host": "100.64.0.10"}
+    bad_bind_res = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "-e",
+            json.dumps(bad_bind_extra),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_bind_res.returncode != 0, (
+        "Tailscale-IP als HTTP-Backend-Bind haette scheitern muessen"
+    )
+
+    # 7. Bootstrap-Check-Mode vor Tailscale-Installation/-Verbindung muss passieren + changed melden
+    fresh_systemd = root_dir / "fresh_systemd"
+    fresh_systemd.mkdir(exist_ok=True)
+    bootstrap_extra = {
+        **base_extra,
+        "dagu_systemd_unit_path": str(fresh_systemd / "dagu.service"),
+        "dagu_manage_service": True,
+        "dagu_tailscale_serve_enabled": True,
+        "dagu_tailscale_bin_path": str(root_dir / "nonexistent_tailscale"),
+    }
+    bootstrap_check = subprocess.run(
+        [
+            _ansible_playbook_bin(),
+            str(playbook),
+            "--check",
+            "--diff",
+            "-e",
+            json.dumps(bootstrap_extra),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bootstrap_check.returncode == 0, (
+        f"Bootstrap --check vor Tailscale-Verbindung fehlgeschlagen:\n"
+        f"{bootstrap_check.stdout}\n{bootstrap_check.stderr}"
+    )
+    assert "Tailscale ist im Check-Mode noch nicht aktiv/verbunden" in bootstrap_check.stdout
+
+    # 8. Funnel-Drift-Recovery: Funnel=true + Proxy aktiv -> `funnel off` UND `serve --bg` laufen
+    ts_log = tmp_path / "tailscale_calls.log"
+    ts_stub = tmp_path / "tailscale"
+    ts_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+        '  echo \'{"BackendState":"Running","Self":{"DNSName":"de-platform.ts.net."}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+        '  echo \'{"TCP":{"443":{"HTTPS":true}},"Web":{"de-platform.ts.net:443":'
+        '{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}},"AllowFunnel":'
+        '{"de-platform.ts.net:443":true}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{ts_log}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ts_stub.chmod(0o755)
+    funnel_extra = {
+        **base_extra,
+        "dagu_tailscale_serve_enabled": True,
+        "dagu_tailscale_bin_path": str(ts_stub),
+    }
+    funnel_apply = subprocess.run(
+        [_ansible_playbook_bin(), str(playbook), "-e", json.dumps(funnel_extra)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert funnel_apply.returncode == 0, funnel_apply.stdout + funnel_apply.stderr
+    ts_calls = ts_log.read_text(encoding="utf-8").splitlines()
+    assert ts_calls == [
+        "funnel --https=443 off",
+        "serve --bg --https=443 http://127.0.0.1:8080",
+    ], f"Unerwartete Tailscale-Aufrufe bei Funnel-Drift-Recovery: {ts_calls!r}"

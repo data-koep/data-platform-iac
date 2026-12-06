@@ -37,10 +37,11 @@ dagu_manage_service: true
 dagu_root_owner: root
 dagu_root_group: root
 
-# Bind-Adresse & Zeitzone (kein 0.0.0.0; HTTPS ausschliesslich ueber Tailscale Serve)
+# Bind-Adresse & Zeitzone (strikt Loopback; HTTPS ausschliesslich ueber Tailscale Serve)
 dagu_bind_host: "127.0.0.1"
 dagu_bind_port: 8080
 dagu_timezone: "Europe/Berlin"
+dagu_tailscale_bin_path: /usr/bin/tailscale
 dagu_tailscale_serve_enabled: true
 dagu_tailscale_serve_https_port: 443
 dagu_tailscale_serve_target: "http://{{ dagu_bind_host }}:{{ dagu_bind_port }}"

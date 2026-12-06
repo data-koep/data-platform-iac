@@ -3,13 +3,13 @@
 - name: Dagu Bind-Adresse und Port pruefen
   ansible.builtin.assert:
     that:
-      - dagu_bind_host | string | trim | length > 0
-      - (dagu_bind_host | string | trim) not in ['0.0.0.0', '::', '[::]']
+      - (dagu_bind_host | string | trim) in ['127.0.0.1', '::1', 'localhost']
       - dagu_bind_port | string is match('^[0-9]+$')
       - (dagu_bind_port | int) >= 1024
       - (dagu_bind_port | int) <= 65535
     fail_msg: >-
-      dagu_bind_host darf nicht leer oder 0.0.0.0/:: sein (ADR 0001) und
+      dagu_bind_host muss strikt eine Loopback-Adresse (127.0.0.1, ::1 oder localhost)
+      sein (kein unauthentifiziertes LAN-/Tailnet-HTTP; ADR 0001 / Issue #4) und
       dagu_bind_port muss eine Ganzzahl im Bereich 1024..65535 sein.
     quiet: true
 
@@ -196,6 +196,16 @@
     - not ansible_check_mode
     - dagu_binary_needs_install | bool
 
+- name: Eigentuemer und Ausfuehrungsrechte des Dagu-Binaries sicherstellen
+  ansible.builtin.file:
+    path: "{{ dagu_bin_path }}"
+    state: file
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0755"
+  notify: Restart dagu
+  when: dagu_bin_stat.stat.exists | default(false) or not ansible_check_mode
+
 # ----- 4. Konfiguration & DAG-Dateien (inkl. Anti-Drift-Bereinigung) -----
 - name: Dagu-Konfiguration rendern
   ansible.builtin.template:
@@ -309,10 +319,13 @@
     - dagu_manage_service | bool
     - not ansible_check_mode or (dagu_unit_stat.stat.exists | default(false))
 
+- name: Ausstehende Dagu-Handler vor Tailscale-Serve ausfuehren
+  ansible.builtin.meta: flush_handlers
+
 # ----- 7. Tailnet-only HTTPS-Proxy via Tailscale Serve (kein Funnel) -----
 - name: Pruefen ob Tailscale-Binary fuer HTTPS-Serve vorhanden ist
   ansible.builtin.stat:
-    path: /usr/bin/tailscale
+    path: "{{ dagu_tailscale_bin_path }}"
   register: dagu_tailscale_bin
   check_mode: false
   when: dagu_tailscale_serve_enabled | bool
@@ -320,7 +333,7 @@
 - name: Tailscale-Status fuer Dagu HTTPS-Serve abfragen
   ansible.builtin.command:
     argv:
-      - tailscale
+      - "{{ dagu_tailscale_bin_path }}"
       - status
       - --json
   register: dagu_tailscale_status
@@ -351,7 +364,20 @@
       }}
   when: dagu_tailscale_serve_enabled | bool
 
-- name: Aktiven Tailscale-Daemon fuer HTTPS-Serve sicherstellen
+- name: Ausstehenden Tailscale-Serve-Bootstrap im Check-Mode melden
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale ist im Check-Mode noch nicht aktiv/verbunden; HTTPS-Serve
+      (--https={{ dagu_tailscale_serve_https_port }} -> {{ dagu_tailscale_serve_target }})
+      wird beim Apply nach Tailscale-Verbindung konfiguriert.
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - dagu_tailscale_serve_enabled | bool
+    - not (dagu_tailscale_running | default(false) | bool)
+      or (dagu_tailscale_dns_name | default('') | length) == 0
+
+- name: Aktiven Tailscale-Daemon fuer HTTPS-Serve beim Apply sicherstellen
   ansible.builtin.assert:
     that:
       - dagu_tailscale_running | default(false) | bool
@@ -361,13 +387,14 @@
       HTTPS-Endpunkt fuer Dagu bereitzustellen (Issue #4).
     quiet: true
   when:
+    - not ansible_check_mode
     - dagu_tailscale_serve_enabled | bool
     - dagu_manage_service | bool
 
 - name: Aktuelle Tailscale-Serve-Konfiguration abfragen
   ansible.builtin.command:
     argv:
-      - tailscale
+      - "{{ dagu_tailscale_bin_path }}"
       - serve
       - status
       - --json
@@ -417,7 +444,7 @@
   ansible.builtin.debug:
     msg: >-
       Tailscale Funnel auf HTTPS-Port {{ dagu_tailscale_serve_https_port }} wuerde
-      deaktiviert werden (strikt Tailnet-only).
+      deaktiviert und der Tailnet-only HTTPS-Proxy neu gesetzt werden.
   changed_when: true
   when:
     - ansible_check_mode
@@ -428,7 +455,7 @@
 - name: Tailscale Funnel fuer Dagu-Port deaktivieren (strikt Tailnet-only)
   ansible.builtin.command:
     argv:
-      - tailscale
+      - "{{ dagu_tailscale_bin_path }}"
       - funnel
       - "--https={{ dagu_tailscale_serve_https_port }}"
       - "off"
@@ -454,7 +481,7 @@
 - name: Tailscale HTTPS-Serve fuer Dagu konfigurieren (nur Tailnet)
   ansible.builtin.command:
     argv:
-      - tailscale
+      - "{{ dagu_tailscale_bin_path }}"
       - serve
       - --bg
       - "--https={{ dagu_tailscale_serve_https_port }}"
@@ -465,3 +492,4 @@
     - dagu_tailscale_serve_enabled | bool
     - dagu_tailscale_running | default(false) | bool
     - not (dagu_tailscale_serve_configured | default(false) | bool)
+      or (dagu_tailscale_funnel_active | default(false) | bool)
