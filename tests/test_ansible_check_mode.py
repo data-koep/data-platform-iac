@@ -9,9 +9,10 @@ insbesondere:
 
 from __future__ import annotations
 
-import getpass
+import grp
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -22,12 +23,27 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _ansible_playbook_bin() -> str:
-    venv_bin = Path(sys.executable).resolve().parent / "ansible-playbook"
-    if venv_bin.is_file():
-        return str(venv_bin)
+    """Wählt bevorzugt das gepinnte `.venv/bin/ansible-playbook` (ohne Symlink-Auflösung)."""
+    candidates = [
+        Path(sys.executable).parent / "ansible-playbook",
+        REPO_ROOT / ".venv" / "bin" / "ansible-playbook",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
     found = shutil.which("ansible-playbook")
     assert found is not None, "ansible-playbook nicht im PATH / .venv gefunden"
     return found
+
+
+def _verified_local_user() -> str:
+    """Ermittelt einen lokal auflösbaren User+Group-Namen unabhängig von LOGNAME/USER."""
+    pw_name = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        grp.getgrnam(pw_name)
+    except KeyError:
+        return str(os.getuid())
+    return pw_name
 
 
 def _make_docker_stub(tmp_path: Path, *, running: bool = False) -> Path:
@@ -95,7 +111,7 @@ def _run_inkasso_check(
     extra_vars = {
         "stacks_root": str(stacks_root),
         "data_root": str(data_root),
-        "target_user": getpass.getuser(),
+        "target_user": _verified_local_user(),
         "inkasso_stack_src": str(REPO_ROOT / "stacks" / "inkasso"),
     }
     env = _ansible_env(
@@ -199,3 +215,19 @@ def test_check_mode_catches_symbolic_nonexistent_owner_on_existing_dir_negative(
     assert res.returncode != 0
     combined = (res.stdout + "\n" + res.stderr).lower()
     assert "chown failed" in combined
+
+
+def test_ansible_helper_prefers_venv_binary_and_ignores_logname() -> None:
+    venv_ansible = Path(sys.executable).parent / "ansible-playbook"
+    if venv_ansible.is_file():
+        assert _ansible_playbook_bin() == str(venv_ansible)
+
+    old_logname = os.environ.get("LOGNAME")
+    os.environ["LOGNAME"] = "nonexistent_logname_user_99999"
+    try:
+        assert _verified_local_user() != "nonexistent_logname_user_99999"
+    finally:
+        if old_logname is None:
+            os.environ.pop("LOGNAME", None)
+        else:
+            os.environ["LOGNAME"] = old_logname

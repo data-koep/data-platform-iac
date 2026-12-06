@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Schlanker lokaler Cross-Model-Review-Wrapper um `codex review` (ADR 0001).
 
-Führt `codex review` nicht-interaktiv lokal gegen das Repo (inkl. `AGENTS.md`) aus
-und speichert das letzte Review-Ergebnis Commit- und Merge-Base-gebunden in
-`.git/local-review.json`, damit `scripts/ci/pr_link.py` den Evidenz-Block
-automatisch und fälschungssicher vorbefüllen kann.
+Führt `codex review` nicht-interaktiv in einem sauberen, `.env`-freien
+Temporär-Snapshot des Repos aus (Commit- und Merge-Base-gepinnt) und speichert
+das Ergebnis in `.git/local-review.json`, damit `scripts/ci/pr_link.py` den
+Evidenz-Block automatisch und fälschungssicher vorbefüllen kann.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,9 +29,16 @@ import risk_gate as rg  # noqa: E402 -- lokaler Import aus scripts/ci
 
 REVIEW_STATE_FILENAME = "local-review.json"
 MAX_STORED_OUTPUT_CHARS = 20_000
-_NO_FINDINGS_RE = re.compile(
-    r"(?i)\b(?:keine\s+(?:substantiellen\s+)?findings|no\s+(?:bugs|issues|findings)|"
-    r"didn't\s+find\s+any\s+(?:bugs|issues|findings))\b"
+_CLEAN_VERDICT_RE = re.compile(
+    r"(?i)^\s*(?:(?:nach\s+prüfung|ergebnis|verdict|summary|fazit)\s*[:\-–]\s*)?"
+    r"(?:es\s+wurden\s+)?(?:keine\s+(?:substantiellen\s+)?findings(?:\s+im\s+diff)?|"
+    r"alles\s+geprüft\s*[–\-:]\s*keine\s+(?:substantiellen\s+)?findings(?:\s+im\s+diff)?|"
+    r"(?:i\s+)?didn't\s+find\s+any\s+(?:bugs|issues|findings)|"
+    r"no\s+(?:bugs|issues|findings)(?:\s+found)?)\s*[.!]?\s*$"
+)
+_CAVEAT_RE = re.compile(
+    r"(?i)\b(?:but|however|aber|jedoch|blocker|error|fail(?:s|ed|ing)?|risk|risiko|"
+    r"warning|warnung|bug|regression)\b"
 )
 _BRACKET_PRIORITY_RE = re.compile(r"(?im)^\s*[-*]\s*\[(P[0-3])\]")
 _SEVERITY_TAG_RE = re.compile(
@@ -77,6 +85,53 @@ def resolve_git_context(*, cwd: Path | None = None) -> tuple[Path, Path, str, st
     return repo_root, git_dir, branch, head_sha, clean_tree
 
 
+def prepare_clean_review_snapshot(
+    repo_root: Path,
+    snapshot_dir: Path,
+    *,
+    head_sha: str,
+    merge_base_sha: str | None = None,
+) -> Path:
+    """Klont nur committete Git-Objekte in ein `.env`-freies, unveränderliches Snapshot-Repo."""
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            "--no-checkout",
+            str(repo_root),
+            str(snapshot_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "remote", "remove", "origin"],
+        cwd=snapshot_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "--quiet", "--detach", head_sha],
+        cwd=snapshot_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if merge_base_sha:
+        subprocess.run(
+            ["git", "branch", "--force", "review-base", merge_base_sha],
+            cwd=snapshot_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    return snapshot_dir
+
+
 def build_codex_review_cmd(
     *,
     codex_bin: str = "codex",
@@ -84,9 +139,12 @@ def build_codex_review_cmd(
     commit: str | None = None,
     uncommitted: bool = False,
     model: str | None = None,
+    read_only_sandbox: bool = True,
 ) -> list[str]:
     """Baut das exakte nicht-interaktive `codex review`-Kommando."""
     cmd = [codex_bin, "review"]
+    if read_only_sandbox:
+        cmd.extend(["-c", 'sandbox_mode="read-only"'])
     if model:
         encoded = json.dumps(model)
         cmd.extend(["-c", f"model={encoded}", "-c", f"review_model={encoded}"])
@@ -145,15 +203,8 @@ def count_review_findings(output: str) -> dict[str, int]:
     return counts
 
 
-def summarize_review_output(output: str, *, max_len: int = 180) -> str:
-    """Extrahiert eine ehrliche Ein-Zeilen-Zusammenfassung (Findings haben immer Vorrang)."""
-    text = output.strip()
-    if not text:
-        return "Codex-Review abgeschlossen (ohne Textausgabe)"
-
-    counts = count_review_findings(text)
-
-    first_substantive = ""
+def _substantive_lines(text: str) -> list[str]:
+    lines: list[str] = []
     for raw_line in text.splitlines():
         line = re.sub(r"\s+", " ", raw_line).strip()
         if not line or _DECORATION_LINE_RE.match(line):
@@ -161,15 +212,31 @@ def summarize_review_output(output: str, *, max_len: int = 180) -> str:
         low = line.lower()
         if any(low.startswith(pref) for pref in _NOISE_PREFIXES):
             continue
-        first_substantive = line
-        break
+        lines.append(line)
+    return lines
+
+
+def summarize_review_output(output: str, *, max_len: int = 180) -> str:
+    """Extrahiert eine ehrliche Ein-Zeilen-Zusammenfassung ohne falsche Nullurteile."""
+    text = output.strip()
+    if not text:
+        return "Codex-Review abgeschlossen (ohne Textausgabe)"
+
+    counts = count_review_findings(text)
+    substantive = _substantive_lines(text)
+    first_substantive = substantive[0] if substantive else ""
 
     if counts:
         order = ("BLOCKER", "P0", "P1", "RISIKO", "P2", "P3", "HINWEIS")
         ordered = [f"{k}={counts[k]}" for k in order if k in counts]
         prefix = f"Findings ({', '.join(ordered)})"
         combined = f"{prefix} – {first_substantive}" if first_substantive else prefix
-    elif _NO_FINDINGS_RE.search(text):
+    elif (
+        substantive
+        and len(substantive) <= 2
+        and all(_CLEAN_VERDICT_RE.match(line) for line in substantive)
+        and not _CAVEAT_RE.search(text)
+    ):
         return "0 Blocker/Risiken (keine Findings)"
     else:
         combined = first_substantive or "Codex-Review abgeschlossen"
@@ -234,6 +301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     base_mode = not args.uncommitted and not args.commit
     base_ref = args.base or "origin/main"
     merge_base_sha: str | None = None
+    resolved_commit: str | None = None
 
     if base_mode:
         merge_base_sha = _git_stdout(["merge-base", base_ref, "HEAD"], cwd=repo_root)
@@ -245,9 +313,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Auth: {auth_msg}\n"
         )
     elif args.commit:
+        resolved_commit = _git_stdout(["rev-parse", f"{args.commit}^{{commit}}"], cwd=repo_root)
         sys.stderr.write(
-            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Commit: `{args.commit}` | "
-            f"Auth: {auth_msg}\n"
+            f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Commit: `{resolved_commit[:8]}` "
+            f"| Auth: {auth_msg}\n"
         )
     else:
         sys.stderr.write(
@@ -255,14 +324,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Auth: {auth_msg}\n"
         )
 
-    cmd = build_codex_review_cmd(
-        codex_bin=args.codex_bin,
-        base_ref=base_ref if base_mode else None,
-        commit=args.commit,
-        uncommitted=args.uncommitted,
-        model=args.model,
-    )
-    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    if args.uncommitted:
+        cmd = build_codex_review_cmd(
+            codex_bin=args.codex_bin,
+            uncommitted=True,
+            model=args.model,
+        )
+        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    else:
+        snapshot_target = resolved_commit or head_sha
+        with tempfile.TemporaryDirectory(prefix="codex-review-snapshot-") as tmp_dir:
+            snapshot_repo = prepare_clean_review_snapshot(
+                repo_root,
+                Path(tmp_dir) / "repo",
+                head_sha=snapshot_target,
+                merge_base_sha=merge_base_sha,
+            )
+            cmd = build_codex_review_cmd(
+                codex_bin=args.codex_bin,
+                base_ref="review-base" if base_mode else None,
+                commit=resolved_commit,
+                model=args.model,
+            )
+            proc = subprocess.run(
+                cmd, cwd=snapshot_repo, capture_output=True, text=True, check=False
+            )
 
     if proc.stdout:
         sys.stdout.write(proc.stdout)
@@ -291,12 +377,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    resolved_commit = (
-        _git_stdout(["rev-parse", f"{args.commit}^{{commit}}"], cwd=repo_root)
-        if args.commit
-        else head_sha
+    # Revalidiere Live-Repo-Zustand nach Review-Ende, um Race-Conditions auszuschließen
+    _, _, _, post_head_sha, post_clean_tree = resolve_git_context(cwd=repo_root)
+    post_merge_base = (
+        _git_stdout(["merge-base", base_ref, "HEAD"], cwd=repo_root) if base_mode else None
     )
-    scope = f"base:{base_ref}" if base_mode else f"commit:{resolved_commit[:8]}"
+    if post_head_sha != head_sha or (base_mode and post_merge_base != merge_base_sha):
+        sys.stderr.write(
+            "[local-review] Hinweis: Git-Refs haben sich während des Reviews geändert – "
+            "`.git/local-review.json` wird nicht gestempelt.\n"
+        )
+        return 0
+
+    scope = f"base:{base_ref}" if base_mode else f"commit:{(resolved_commit or head_sha)[:8]}"
     payload: dict[str, Any] = {
         "tool": "codex-cli",
         "head_sha": head_sha,
@@ -304,7 +397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "branch": branch,
         "scope": scope,
         "base_ref": base_ref if base_mode else None,
-        "clean_tree": clean_tree,
+        "clean_tree": clean_tree and post_clean_tree,
         "model": actual_model,
         "finding_counts": finding_counts,
         "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -314,7 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state_path = write_review_state(git_dir, payload)
     dirty_hint = (
         ""
-        if clean_tree
+        if (clean_tree and post_clean_tree)
         else " (WARNUNG: Arbeitskopie war dirty – `pr_link.py` übernimmt nur saubere Reviews)"
     )
     model_hint = f" | Modell: `{actual_model}`" if actual_model else ""

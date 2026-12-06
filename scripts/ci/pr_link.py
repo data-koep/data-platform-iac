@@ -74,7 +74,7 @@ def load_local_review_evidence(
 
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None, f"Hinweis: `{state_path}` ist unlesbar und wird ignoriert."
 
     if not isinstance(data, dict):

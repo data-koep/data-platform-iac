@@ -70,10 +70,19 @@ def feature_repo(tmp_path: Path) -> Path:
 
 
 def test_build_codex_review_cmd_modes() -> None:
-    assert lr.build_codex_review_cmd() == ["codex", "review", "--base", "origin/main"]
+    assert lr.build_codex_review_cmd() == [
+        "codex",
+        "review",
+        "-c",
+        'sandbox_mode="read-only"',
+        "--base",
+        "origin/main",
+    ]
     assert lr.build_codex_review_cmd(base_ref="main", model="gpt-5.4") == [
         "codex",
         "review",
+        "-c",
+        'sandbox_mode="read-only"',
         "-c",
         'model="gpt-5.4"',
         "-c",
@@ -84,10 +93,18 @@ def test_build_codex_review_cmd_modes() -> None:
     assert lr.build_codex_review_cmd(commit="abc1234") == [
         "codex",
         "review",
+        "-c",
+        'sandbox_mode="read-only"',
         "--commit",
         "abc1234",
     ]
-    assert lr.build_codex_review_cmd(uncommitted=True) == ["codex", "review", "--uncommitted"]
+    assert lr.build_codex_review_cmd(uncommitted=True) == [
+        "codex",
+        "review",
+        "-c",
+        'sandbox_mode="read-only"',
+        "--uncommitted",
+    ]
 
 
 def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
@@ -117,6 +134,12 @@ def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
     assert "0 Blocker" not in mixed_summary
     assert "P1=1" in mixed_summary
     assert "BLOCKER=1" in mixed_summary
+
+    # Regressionstest (P2): Caveat ohne Tag darf ebenfalls NICHT zu `0 Blocker/Risiken` werden
+    caveat_only = "No issues with the tests, but deployment always fails."
+    caveat_summary = lr.summarize_review_output(caveat_only)
+    assert "0 Blocker" not in caveat_summary
+    assert "deployment always fails" in caveat_summary
 
 
 def test_local_review_rejects_when_codex_not_logged_in_negative(
@@ -150,8 +173,34 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     head_sha = _git(feature_repo, "rev-parse", "HEAD")
     merge_base_sha = _git(feature_repo, "merge-base", "origin/main", "HEAD")
 
-    # 1. Sauberer --base-Lauf schreibt .git/local-review.json inkl. Modell + Merge-Base
-    rc = lr.main(["--codex-bin", str(stub)])
+    # 1. Sauberer --base-Lauf nutzt .env-freien Snapshot und schreibt .git/local-review.json
+    (feature_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    _git(feature_repo, "add", ".gitignore")
+    _git(feature_repo, "commit", "-qm", "ignore .env")
+    (feature_repo / ".env").write_text("DEMO_PLACEHOLDER=1\n", encoding="utf-8")
+    head_sha = _git(feature_repo, "rev-parse", "HEAD")
+    merge_base_sha = _git(feature_repo, "merge-base", "origin/main", "HEAD")
+
+    # Stub prüft zusätzlich, dass `.env` im Snapshot-Workspace NICHT existiert
+    env_check_stub = tmp_path / "codex-env-check"
+    env_check_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{log_file}"\n'
+        'if [[ "$1" == "login" && "$2" == "status" ]]; then\n'
+        '  printf "Logged in using ChatGPT\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        "if [[ -e .env ]]; then\n"
+        '  printf "LEAKED_ENV_IN_SNAPSHOT\\n" >&2\n'
+        "  exit 99\n"
+        "fi\n"
+        'printf "Alles geprüft – keine Findings im Diff.\\n"\n'
+        'printf "OpenAI Codex v0.114.0\\nmodel: gpt-5.4-codex\\n" >&2\n',
+        encoding="utf-8",
+    )
+    env_check_stub.chmod(env_check_stub.stat().st_mode | stat.S_IXUSR)
+
+    rc = lr.main(["--codex-bin", str(env_check_stub)])
     assert rc == 0
     capsys.readouterr()
 
@@ -163,7 +212,9 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     assert state["model"] == "gpt-5.4-codex"
     assert state["clean_tree"] is True
     assert state["scope"] == "base:origin/main"
-    assert "review --base origin/main" in log_file.read_text(encoding="utf-8")
+    assert 'review -c sandbox_mode="read-only" --base review-base' in log_file.read_text(
+        encoding="utf-8"
+    )
 
     rc_pr = pl.main(
         [
@@ -245,3 +296,13 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     )
     assert evidence is None
     assert warning is not None and "dirty" in warning.lower()
+
+    # 5. Negativtest (P3): Ungültige UTF-8-Bytes in `.git/local-review.json` crashen pr_link nicht
+    (feature_repo / ".git" / lr.REVIEW_STATE_FILENAME).write_bytes(b"\xff\xfe\x00invalid")
+    bad_utf8_ev, bad_utf8_warn = pl.load_local_review_evidence(
+        feature_repo / ".git",
+        head_sha=_git(feature_repo, "rev-parse", "HEAD"),
+        base_branch="main",
+    )
+    assert bad_utf8_ev is None
+    assert bad_utf8_warn is not None and "unlesbar" in bad_utf8_warn.lower()
