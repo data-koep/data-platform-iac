@@ -1,0 +1,15 @@
+# MANAGED BY ANSIBLE
+name: inkasso-daily
+description: Taeglicher Inkasso-Simulator-Tick mit anschliessender Read-Only-DQ-Pruefung (VM 103).
+schedule: "15 3 * * *"
+queue: inkasso
+overlap_policy: skip
+timeout_sec: 1800
+hist_retention_days: 30
+steps:
+  - name: inkasso-tick
+    command: sudo -n /usr/local/sbin/inkasso-run-tick
+  - name: inkasso-dq
+    command: sudo -n /usr/local/sbin/inkasso-run-dq
+    depends:
+      - inkasso-tick

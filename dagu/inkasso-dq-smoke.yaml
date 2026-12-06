@@ -1,0 +1,10 @@
+# MANAGED BY ANSIBLE
+name: inkasso-dq-smoke
+description: Manueller Read-Only-DQ-Smoke-Check gegen inkasso-pg ohne Datenbank-Mutation (VM 103).
+queue: inkasso
+overlap_policy: skip
+timeout_sec: 600
+hist_retention_days: 30
+steps:
+  - name: inkasso-dq
+    command: sudo -n /usr/local/sbin/inkasso-run-dq

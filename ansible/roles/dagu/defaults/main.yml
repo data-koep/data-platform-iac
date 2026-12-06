@@ -1,0 +1,65 @@
+---
+# Dagu-Binary (SHA256-gepinnt, dagucloud/dagu Release)
+dagu_version: "2.28.1"
+dagu_archive_url: >-
+  https://github.com/dagucloud/dagu/releases/download/v{{ dagu_version }}/dagu_{{ dagu_version }}_linux_amd64.tar.gz
+dagu_archive_sha256: "f7139a4144a5f5c1691f1490096480fca8abc0cf8b45827ac04ab8935a7365de"
+dagu_binary_sha256: "b8524bf3e428d87f265da9303038d4de3b3ad544223e905cf49025d4a5b2ddbc"
+
+# System-User ohne docker-Gruppe (numerische UID/GID fuer Check-Mode-Sicherheit)
+dagu_user: dagu
+dagu_group: dagu
+dagu_uid: 975
+dagu_gid: 975
+
+# Konfigurierbare Basis-Pfade & Test-Overrides (Produktions-Defaults strikt Systempfade / root)
+dagu_bin_path: /usr/local/bin/dagu
+dagu_cache_dir: /var/cache/dagu
+dagu_config_dir: /etc/dagu
+dagu_dags_dir: "{{ dagu_config_dir }}/dags"
+dagu_docker_config_dir: "{{ dagu_config_dir }}/docker-config"
+dagu_state_dir: /var/lib/dagu
+dagu_data_dir: "{{ dagu_state_dir }}/data"
+dagu_suspend_flags_dir: "{{ dagu_data_dir }}/suspend"
+dagu_artifact_dir: "{{ dagu_data_dir }}/artifacts"
+dagu_event_store_dir: "{{ dagu_state_dir }}/events"
+dagu_wiki_dir: "{{ dagu_state_dir }}/wiki"
+dagu_log_dir: /var/log/dagu
+dagu_admin_logs_dir: "{{ dagu_log_dir }}/admin"
+dagu_systemd_unit_path: /etc/systemd/system/dagu.service
+dagu_sudoers_path: /etc/sudoers.d/dagu-inkasso
+dagu_wrapper_dir: /usr/local/sbin
+dagu_lock_dir: /var/lib/inkasso-locks
+dagu_tick_lock_file: "{{ dagu_lock_dir }}/inkasso-run-tick.lock"
+dagu_dags_src: "{{ playbook_dir }}/../dagu"
+dagu_visudo_cmd: "/usr/sbin/visudo -cf %s"
+dagu_manage_user: true
+dagu_manage_service: true
+dagu_root_owner: root
+dagu_root_group: root
+
+# Bind-Adresse, Auth & Zeitzone (strikt Loopback; HTTPS ausschliesslich ueber Tailscale Serve)
+dagu_bind_host: "127.0.0.1"
+dagu_bind_port: 8080
+dagu_timezone: "Europe/Berlin"
+dagu_auth_username: "dagu_admin"
+dagu_auth_password: "{{ lookup('env', 'DAGU_BASIC_AUTH_PASSWORD') | default('', true) }}"
+dagu_auth_password_file: "{{ dagu_config_dir }}/auth.password"
+dagu_tailscale_bin_path: /usr/bin/tailscale
+dagu_tailscale_serve_enabled: true
+dagu_tailscale_serve_https_port: 443
+dagu_tailscale_serve_state_file: "{{ dagu_config_dir }}/tailscale-serve.target"
+dagu_tailscale_backend_addr: >-
+  {{
+    ('[' ~ (dagu_bind_host | string | trim) ~ ']')
+    if (':' in (dagu_bind_host | string | trim))
+    else (dagu_bind_host | string | trim)
+  }}:{{ dagu_bind_port }}
+dagu_tailscale_serve_target: "http://{{ dagu_tailscale_backend_addr }}"
+
+# Inkasso-Wrapper-Parameter
+dagu_inkasso_stack_dir: "{{ stacks_root | default('/opt/stacks') }}/inkasso"
+dagu_inkasso_sim_image: "homelab-inkasso-sim:0.1.0"
+dagu_docker_network: "{{ docker_network | default('de-platform') }}"
+dagu_inkasso_pg_host: "inkasso-pg"
+dagu_inkasso_pg_port: 5432

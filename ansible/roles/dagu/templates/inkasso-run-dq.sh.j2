@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# MANAGED BY ANSIBLE - manuelle Aenderungen werden ueberschrieben
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+  echo "Fehler: $(basename "$0") akzeptiert keine Argumente." >&2
+  exit 2
+fi
+
+export DOCKER_CONFIG="{{ dagu_docker_config_dir }}"
+cd "{{ dagu_inkasso_stack_dir }}"
+
+exec docker run --rm \
+  --user 1000:1000 \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --tmpfs /tmp:size=64m \
+  --memory 1g \
+  --network "{{ dagu_docker_network }}" \
+  --env-file "{{ dagu_inkasso_stack_dir }}/.env.ro" \
+  -e "TZ={{ dagu_timezone }}" \
+  --entrypoint python \
+  "{{ dagu_inkasso_sim_image }}" \
+  /app/dq_check.py \
+  --db \
+  --host "{{ dagu_inkasso_pg_host }}" \
+  --port "{{ dagu_inkasso_pg_port }}"

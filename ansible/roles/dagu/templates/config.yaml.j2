@@ -1,0 +1,40 @@
+# MANAGED BY ANSIBLE - manuelle Aenderungen werden ueberschrieben
+host: "{{ dagu_bind_host | string | trim }}"
+port: {{ dagu_bind_port | int }}
+tz: "{{ dagu_timezone }}"
+
+check_updates: false
+allow_web_upgrade: false
+default_shell: /bin/bash
+
+auth:
+  mode: basic
+  basic:
+    username: "{{ dagu_auth_username }}"
+    password_file: "{{ dagu_auth_password_file }}"
+
+permissions:
+  write_dags: false
+  run_dags: true
+
+terminal:
+  enabled: false
+
+coordinator:
+  enabled: false
+
+queues:
+  enabled: true
+  config:
+    - name: inkasso
+      max_concurrency: 1
+
+paths:
+  dags_dir: "{{ dagu_dags_dir }}"
+  data_dir: "{{ dagu_data_dir }}"
+  log_dir: "{{ dagu_log_dir }}"
+  admin_logs_dir: "{{ dagu_admin_logs_dir }}"
+  suspend_flags_dir: "{{ dagu_suspend_flags_dir }}"
+  artifact_dir: "{{ dagu_artifact_dir }}"
+  event_store_dir: "{{ dagu_event_store_dir }}"
+  wiki_dir: "{{ dagu_wiki_dir }}"

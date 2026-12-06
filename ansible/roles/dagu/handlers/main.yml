@@ -1,0 +1,16 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - not ansible_check_mode
+    - dagu_manage_service | bool
+
+- name: Restart dagu
+  ansible.builtin.systemd_service:
+    name: dagu
+    state: restarted
+    daemon_reload: true
+  when:
+    - not ansible_check_mode
+    - dagu_manage_service | bool
