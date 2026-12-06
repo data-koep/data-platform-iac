@@ -1,8 +1,5 @@
 FROM python:3.14-slim@sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49
 
-ARG SOURCE_SHA256=dev
-LABEL org.homelab.inkasso.source_sha256="${SOURCE_SHA256}"
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -17,6 +14,9 @@ COPY dq_check.py /app/dq_check.py
 COPY sql/ /app/sql/
 
 RUN chmod -R a+rX /app
+
+ARG SOURCE_SHA256=dev
+LABEL org.homelab.inkasso.source_sha256="${SOURCE_SHA256}"
 
 USER 1000:1000
 

@@ -2871,7 +2871,7 @@ def run_tick(
                     """
                     UPDATE inkasso.simulator_laeufe
                     SET status = 'completed',
-                        beendet_am = clock_timestamp(),
+                        beendet_am = GREATEST(gestartet_am, clock_timestamp()),
                         neue_akten = %s,
                         neue_mahnungen = %s,
                         neue_zahlungen = %s,

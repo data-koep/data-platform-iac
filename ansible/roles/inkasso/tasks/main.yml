@@ -216,8 +216,29 @@
         import hashlib, pathlib
         root = pathlib.Path(".")
         h = hashlib.sha256()
+        in_sim = False
+        in_build = False
+        sim_build_lines = []
+        for line in (root / "compose.yml").read_text(encoding="utf-8").splitlines():
+            if line.startswith("  inkasso-sim:"):
+                in_sim = True
+                continue
+            if in_sim and line.startswith("  ") and not line.startswith("    "):
+                break
+            if not in_sim:
+                continue
+            if line.startswith("    image:"):
+                in_build = False
+                sim_build_lines.append(line)
+            elif line.startswith("    build:"):
+                in_build = True
+                sim_build_lines.append(line)
+            elif in_build and line.startswith("      "):
+                sim_build_lines.append(line)
+            elif line.startswith("    "):
+                in_build = False
+        h.update("\n".join(sim_build_lines).encode("utf-8") + b"\0")
         files = [
-            root / "compose.yml",
             root / "Dockerfile",
             root / "dq_check.py",
             *sorted((root / "sql").glob("*.sql")),

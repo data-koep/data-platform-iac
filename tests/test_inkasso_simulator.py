@@ -1506,6 +1506,41 @@ def test_installment_plan_evaluates_erste_rate_am_even_when_day_differs() -> Non
     assert akte.forderungen[0].ledger.restbetrag_eur == ZERO
     assert plan_feb.status == "erfuellt"
 
+    # Folgemonats-Wiederaufnahme: Plan bleibt nach Rate 1 (05.02.) aktiv -> Rate 2 am 20.03.
+    plan_recur = ZahlungsplanState(
+        zahlungsplan_id=3,
+        akte_id=1,
+        vereinbart_am=date(2024, 1, 20),
+        gesamtbetrag_eur=D("300.00"),
+        raten_anzahl=3,
+        ratenbetrag_eur=D("100.00"),
+        faelligkeitstag_im_monat=20,
+        erste_rate_am=date(2024, 2, 5),
+    )
+    akte.aktenstatus = "ratenzahlung"
+    akte.abgeschlossen_am = None
+    akte.active_plan = plan_recur
+    akte.forderungen[0].ledger = ForderungLedger(forderung_id=1, ursprungsbetrag_eur=D("300.00"))
+    akte.last_interest_event_date = None
+    buf3 = ChangeBuffer()
+    counters3 = RunCounters()
+    closed3: list[int] = []
+    _process_installment_plans(
+        state, date(2024, 2, 5), make_day_rng(1, "mini", date(2024, 2, 5)), buf3, counters3, closed3
+    )
+    assert plan_recur.status == "aktiv"
+    after_feb5 = counters3.neue_zahlungen + plan_recur.verpasste_raten_folge
+    assert after_feb5 == 1
+    _process_installment_plans(
+        state,
+        date(2024, 3, 20),
+        make_day_rng(1, "mini", date(2024, 3, 20)),
+        buf3,
+        counters3,
+        closed3,
+    )
+    assert counters3.neue_zahlungen + plan_recur.verpasste_raten_folge == 2
+
 
 @pytest.mark.pg_integration
 def test_interrupted_running_tick_recovers_without_reset_and_preserves_history(
