@@ -430,6 +430,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return proc.returncode
 
     review_text = proc.stdout.strip() or proc.stderr.strip()
+    if not review_text:
+        sys.stderr.write(
+            "[local-review] Fehler: `codex review` lieferte keine Ausgabe – "
+            "`.git/local-review.json` wird nicht geschrieben.\n"
+        )
+        return 1
     actual_model = extract_reviewer_model(proc.stderr, proc.stdout, requested_model=args.model)
     finding_counts = count_review_findings(review_text)
     summary = args.summary.strip() if args.summary else summarize_review_output(review_text)

@@ -25,7 +25,10 @@ _GITHUB_REMOTE_RE = re.compile(
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _LOCAL_REVIEW_STATE_FILE = "local-review.json"
-_CLOSING_DIRECTIVE_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)#(\d+)\b")
+_CLOSING_DIRECTIVE_RE = re.compile(
+    r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)"
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b"
+)
 _VM103_DEPLOY_PREFIXES: tuple[str, ...] = ("ansible/", "stacks/", "dbt/", "dagu/")
 _VM103_DEPLOY_BASENAME_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|.*-)compose.*\.ya?ml$", re.IGNORECASE),

@@ -308,9 +308,25 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     assert "Codex+CLI+lokal" in pushed_cap.out
     assert pushed_cap.err == ""
 
-    # 1d. Regressionstest (P2): Issue-Closing-Keywords im Review-Text werden neutralisiert
-    assert "Closes #17" not in pl.neutralize_issue_closing_keywords("Fix Closes #17 und fixes: #3")
-    assert "fixes: #3" not in pl.neutralize_issue_closing_keywords("Fix Closes #17 und fixes: #3")
+    # 1d. Regressionstest (P2): Issue-Closing-Keywords (lokal + owner/repo#N) werden neutralisiert
+    raw_ref_text = "Fix Closes #17, fixes: #3 und resolves data-koep/data-platform-iac#42"
+    sanitized = pl.neutralize_issue_closing_keywords(raw_ref_text)
+    assert "Closes #17" not in sanitized
+    assert "fixes: #3" not in sanitized
+    assert "data-koep/data-platform-iac#42" not in sanitized
+
+    # 1e. Regressionstest (P2): Leerer Codex-Output (Exit 0) darf kein Evidenz-State schreiben
+    empty_dir = tmp_path / "empty_codex"
+    empty_dir.mkdir()
+    empty_stub, _ = _make_stub_codex(empty_dir, logged_in=True, review_stdout="", review_stderr="")
+    state_file.unlink()
+    rc_empty = lr.main(["--codex-bin", str(empty_stub)])
+    assert rc_empty == 1
+    assert "keine Ausgabe" in capsys.readouterr().err
+    assert not state_file.exists()
+    # Stelle State für nachfolgende Stale-Tests wieder her
+    assert lr.main(["--codex-bin", rel_codex_bin]) == 0
+    capsys.readouterr()
 
     # 1b. Regressionstest (P2): Abweichende Merge-Base (z. B. lokales main != origin/main)
     evidence_bad_mb, warning_bad_mb = pl.load_local_review_evidence(
