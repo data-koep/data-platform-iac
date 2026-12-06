@@ -560,12 +560,18 @@ def _iter_ansible_tasks(raw: Any) -> list[dict[str, Any]]:
     return tasks
 
 
-def _when_contains_check_mode(task: dict[str, Any]) -> bool:
+_CHECK_MODE_NEGATED_RE = re.compile(
+    r"(?i)(?:\bnot\s+\(?\s*ansible_check_mode\b|\bansible_check_mode\b\s*(?:==|is)\s*false\b)"
+)
+
+
+def _when_excludes_check_mode(task: dict[str, Any]) -> bool:
+    """Prüft, dass `when:` den Check-Mode tatsächlich negiert (nicht invertiert)."""
     when = task.get("when")
     if isinstance(when, str):
-        return "ansible_check_mode" in when
+        return bool(_CHECK_MODE_NEGATED_RE.search(when))
     if isinstance(when, list):
-        return any("ansible_check_mode" in str(cond) for cond in when)
+        return any(_CHECK_MODE_NEGATED_RE.search(str(cond)) for cond in when)
     return False
 
 
@@ -597,10 +603,10 @@ def find_unguarded_ansible_handlers(roles_root: Path) -> list[str]:
                     "restarted",
                 }:
                     needs_guard = True
-            if needs_guard and not _when_contains_check_mode(task):
+            if needs_guard and not _when_excludes_check_mode(task):
                 violations.append(
                     f"{handler_file.as_posix()} [{name}]: "
-                    "Handler braucht `ansible_check_mode`-Guard"
+                    "Handler braucht `not ansible_check_mode`-Guard"
                 )
     return violations
 
@@ -654,7 +660,7 @@ def find_symbolic_self_created_owners(roles_root: Path) -> list[str]:
             continue
 
         for tf, task in all_tasks:
-            if _when_contains_check_mode(task):
+            if _when_excludes_check_mode(task):
                 continue
             name = str(task.get("name", "<unnamed>"))
             for mod in _FILE_OWNER_MODULES:
@@ -693,9 +699,10 @@ def find_unpinned_get_url_tasks(ansible_root: Path) -> list[str]:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         tasks_to_check: list[dict[str, Any]] = []
         if isinstance(loaded, list):
+            play_sections = ("pre_tasks", "tasks", "post_tasks", "handlers")
             for entry in loaded:
-                if isinstance(entry, dict) and ("tasks" in entry or "pre_tasks" in entry):
-                    for section in ("pre_tasks", "tasks", "post_tasks", "handlers"):
+                if isinstance(entry, dict) and any(section in entry for section in play_sections):
+                    for section in play_sections:
                         tasks_to_check.extend(_iter_ansible_tasks(entry.get(section)))
                 else:
                     tasks_to_check.extend(_iter_ansible_tasks([entry]))
@@ -716,13 +723,18 @@ def test_ansible_handlers_have_check_mode_guards_and_negative(tmp_path: Path) ->
     bad_handler.parent.mkdir(parents=True)
     bad_handler.write_text(
         "---\n"
-        "- name: Restart demo\n"
+        "- name: Restart demo missing guard\n"
         "  ansible.builtin.systemd_service:\n"
         "    name: demo\n"
-        "    state: restarted\n",
+        "    state: restarted\n"
+        "- name: Restart demo inverted guard\n"
+        "  ansible.builtin.systemd_service:\n"
+        "    name: demo\n"
+        "    state: restarted\n"
+        "  when: ansible_check_mode\n",
         encoding="utf-8",
     )
-    assert len(find_unguarded_ansible_handlers(tmp_path)) == 1
+    assert len(find_unguarded_ansible_handlers(tmp_path)) == 2
 
 
 def test_ansible_roles_use_numeric_uid_for_self_created_users_and_negative(tmp_path: Path) -> None:
@@ -746,12 +758,19 @@ def test_ansible_roles_use_numeric_uid_for_self_created_users_and_negative(tmp_p
         "    path: /srv/data/demo\n"
         "    state: directory\n"
         '    owner: "{{ demo_user }}"\n'
-        '    group: "{{ demo_uid }}"\n',
+        '    group: "{{ demo_uid }}"\n'
+        "- name: Inverted check-mode guard must still fail\n"
+        "  ansible.builtin.file:\n"
+        "    path: /srv/data/demo2\n"
+        "    state: directory\n"
+        '    owner: "{{ demo_user }}"\n'
+        '    group: "{{ demo_uid }}"\n'
+        "  when: ansible_check_mode\n",
         encoding="utf-8",
     )
     hits = find_symbolic_self_created_owners(tmp_path)
-    assert len(hits) == 1
-    assert "owner" in hits[0]
+    assert len(hits) == 2
+    assert all("owner" in hit for hit in hits)
 
 
 def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None:
@@ -768,4 +787,17 @@ def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None
         "    dest: /etc/apt/keyrings/demo.gpg\n",
         encoding="utf-8",
     )
-    assert len(find_unpinned_get_url_tasks(tmp_path)) == 1
+    bad_post_play = tmp_path / "playbooks" / "post_only.yml"
+    bad_post_play.parent.mkdir(parents=True)
+    bad_post_play.write_text(
+        "---\n"
+        "- name: Post-tasks-only play\n"
+        "  hosts: localhost\n"
+        "  post_tasks:\n"
+        "    - name: Unpinned post_task download\n"
+        "      ansible.builtin.get_url:\n"
+        "        url: https://example.invalid/post.gpg\n"
+        "        dest: /etc/apt/keyrings/post.gpg\n",
+        encoding="utf-8",
+    )
+    assert len(find_unpinned_get_url_tasks(tmp_path)) == 2

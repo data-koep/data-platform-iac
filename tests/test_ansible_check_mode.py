@@ -49,6 +49,29 @@ def _make_docker_stub(tmp_path: Path, *, running: bool = False) -> Path:
     return bin_dir
 
 
+def _ansible_env(
+    tmp_path: Path,
+    *,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Erstellt eine isolierte Ansible-Umgebung mit schreibbaren Temp-Verzeichnissen."""
+    ansible_home = tmp_path / "ansible_home"
+    ansible_tmp = tmp_path / "ansible_tmp"
+    ansible_home.mkdir(exist_ok=True)
+    ansible_tmp.mkdir(exist_ok=True)
+    env = {
+        **os.environ,
+        "ANSIBLE_HOME": str(ansible_home),
+        "ANSIBLE_LOCAL_TEMP": str(ansible_tmp),
+        "ANSIBLE_REMOTE_TEMP": str(ansible_tmp),
+        "ANSIBLE_LOCALHOST_WARNING": "False",
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _run_inkasso_check(
     tmp_path: Path,
     *,
@@ -75,16 +98,16 @@ def _run_inkasso_check(
         "target_user": getpass.getuser(),
         "inkasso_stack_src": str(REPO_ROOT / "stacks" / "inkasso"),
     }
-    env = {
-        **os.environ,
-        "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
-        "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
-        "ANSIBLE_LOCALHOST_WARNING": "False",
-        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
-        "INKASSO_ADMIN_PASSWORD": "test_admin_pw_check_mode_1234",
-        "INKASSO_APP_PASSWORD": "test_app_pw_check_mode_1234",
-        "INKASSO_ETL_RO_PASSWORD": "test_ro_pw_check_mode_1234",
-    }
+    env = _ansible_env(
+        tmp_path,
+        extra={
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "ANSIBLE_ROLES_PATH": str(REPO_ROOT / "ansible" / "roles"),
+            "INKASSO_ADMIN_PASSWORD": "test_admin_pw_check_mode_1234",
+            "INKASSO_APP_PASSWORD": "test_app_pw_check_mode_1234",
+            "INKASSO_ETL_RO_PASSWORD": "test_ro_pw_check_mode_1234",
+        },
+    )
     return subprocess.run(
         [
             _ansible_playbook_bin(),
@@ -164,11 +187,7 @@ def test_check_mode_catches_symbolic_nonexistent_owner_on_existing_dir_negative(
         '        mode: "0700"\n',
         encoding="utf-8",
     )
-    env = {
-        **os.environ,
-        "ANSIBLE_LOCALHOST_WARNING": "False",
-        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
-    }
+    env = _ansible_env(tmp_path)
     res = subprocess.run(
         [_ansible_playbook_bin(), str(playbook), "--check"],
         cwd=REPO_ROOT,

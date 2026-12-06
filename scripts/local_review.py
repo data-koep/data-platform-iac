@@ -2,8 +2,9 @@
 """Schlanker lokaler Cross-Model-Review-Wrapper um `codex review` (ADR 0001).
 
 Führt `codex review` nicht-interaktiv lokal gegen das Repo (inkl. `AGENTS.md`) aus
-und speichert das letzte Review-Ergebnis Commit-gebunden in `.git/local-review.json`,
-damit `scripts/ci/pr_link.py` den Evidenz-Block automatisch vorbefüllen kann.
+und speichert das letzte Review-Ergebnis Commit- und Merge-Base-gebunden in
+`.git/local-review.json`, damit `scripts/ci/pr_link.py` den Evidenz-Block
+automatisch und fälschungssicher vorbefüllen kann.
 """
 
 from __future__ import annotations
@@ -31,7 +32,11 @@ _NO_FINDINGS_RE = re.compile(
     r"(?i)\b(?:keine\s+(?:substantiellen\s+)?findings|no\s+(?:bugs|issues|findings)|"
     r"didn't\s+find\s+any\s+(?:bugs|issues|findings))\b"
 )
-_SEVERITY_TAG_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(blocker|risiko|hinweis|p0|p1|p2)\b")
+_BRACKET_PRIORITY_RE = re.compile(r"(?im)^\s*[-*]\s*\[(P[0-3])\]")
+_SEVERITY_TAG_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(blocker|risiko|hinweis|p0|p1|p2|p3)(?:\*\*)?\s*:"
+)
+_CODEX_MODEL_BANNER_RE = re.compile(r"(?im)^model:\s*(\S+)\s*$")
 _DECORATION_LINE_RE = re.compile(r"^[\s\-=*_`#]+$")
 _NOISE_PREFIXES = (
     "openai codex",
@@ -83,7 +88,8 @@ def build_codex_review_cmd(
     """Baut das exakte nicht-interaktive `codex review`-Kommando."""
     cmd = [codex_bin, "review"]
     if model:
-        cmd.extend(["-c", f"model={json.dumps(model)}"])
+        encoded = json.dumps(model)
+        cmd.extend(["-c", f"model={encoded}", "-c", f"review_model={encoded}"])
     if uncommitted:
         cmd.append("--uncommitted")
     elif commit:
@@ -118,19 +124,34 @@ def check_codex_auth(codex_bin: str = "codex") -> tuple[bool, str]:
     return True, detail or "Logged in"
 
 
+def extract_reviewer_model(*texts: str, requested_model: str | None = None) -> str | None:
+    """Liest das tatsächlich von Codex gemeldete Modell aus dem CLI-Banner aus."""
+    for text in texts:
+        match = _CODEX_MODEL_BANNER_RE.search(text)
+        if match:
+            return match.group(1).strip()
+    return requested_model
+
+
+def count_review_findings(output: str) -> dict[str, int]:
+    """Zählt strukturierte Findings (`- [P0..P3]` sowie `Blocker:`/`Risiko:`/`Hinweis:`)."""
+    counts: dict[str, int] = {}
+    for match in _BRACKET_PRIORITY_RE.finditer(output):
+        key = match.group(1).upper()
+        counts[key] = counts.get(key, 0) + 1
+    for match in _SEVERITY_TAG_RE.finditer(output):
+        key = match.group(1).upper()
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def summarize_review_output(output: str, *, max_len: int = 180) -> str:
-    """Extrahiert eine kompakte Ein-Zeilen-Zusammenfassung aus dem Codex-Review-Output."""
+    """Extrahiert eine ehrliche Ein-Zeilen-Zusammenfassung (Findings haben immer Vorrang)."""
     text = output.strip()
     if not text:
         return "Codex-Review abgeschlossen (ohne Textausgabe)"
 
-    if _NO_FINDINGS_RE.search(text):
-        return "0 Blocker/Risiken (keine Findings)"
-
-    counts: dict[str, int] = {}
-    for match in _SEVERITY_TAG_RE.finditer(text):
-        key = match.group(1).upper()
-        counts[key] = counts.get(key, 0) + 1
+    counts = count_review_findings(text)
 
     first_substantive = ""
     for raw_line in text.splitlines():
@@ -143,20 +164,15 @@ def summarize_review_output(output: str, *, max_len: int = 180) -> str:
         first_substantive = line
         break
 
-    prefix = ""
     if counts:
-        ordered = [
-            f"{k}={counts[k]}"
-            for k in ("BLOCKER", "P0", "P1", "RISIKO", "P2", "HINWEIS")
-            if k in counts
-        ]
-        if ordered:
-            prefix = f"Findings ({', '.join(ordered)})"
-
-    if prefix and first_substantive:
-        combined = f"{prefix} – {first_substantive}"
+        order = ("BLOCKER", "P0", "P1", "RISIKO", "P2", "P3", "HINWEIS")
+        ordered = [f"{k}={counts[k]}" for k in order if k in counts]
+        prefix = f"Findings ({', '.join(ordered)})"
+        combined = f"{prefix} – {first_substantive}" if first_substantive else prefix
+    elif _NO_FINDINGS_RE.search(text):
+        return "0 Blocker/Risiken (keine Findings)"
     else:
-        combined = prefix or first_substantive or "Codex-Review abgeschlossen"
+        combined = first_substantive or "Codex-Review abgeschlossen"
 
     if len(combined) > max_len:
         return combined[: max_len - 1].rstrip() + "…"
@@ -192,7 +208,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Aktuelle uncommittete Arbeitskopie prüfen (wird nicht als HEAD-Evidenz gestempelt)",
     )
-    parser.add_argument("--model", default=None, help="Optionales Codex-Modell (`-c model=...`)")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Optionales Codex-Modell (`-c model=... -c review_model=...`)",
+    )
     parser.add_argument(
         "--summary",
         default=None,
@@ -213,13 +233,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root, git_dir, branch, head_sha, clean_tree = resolve_git_context()
     base_mode = not args.uncommitted and not args.commit
     base_ref = args.base or "origin/main"
+    merge_base_sha: str | None = None
 
     if base_mode:
+        merge_base_sha = _git_stdout(["merge-base", base_ref, "HEAD"], cwd=repo_root)
         changed = rg.git_changed_files(base_ref, cwd=str(repo_root))
         risk_level, _ = rg.classify_paths(changed)
         sys.stderr.write(
             f"[local-review] Branch `{branch}` ({head_sha[:8]}) | Risiko: `{risk_level}` "
-            f"({len(changed)} Dateien) | Basis: `{base_ref}` | Auth: {auth_msg}\n"
+            f"({len(changed)} Dateien) | Basis: `{base_ref}` ({merge_base_sha[:8]}) | "
+            f"Auth: {auth_msg}\n"
         )
     elif args.commit:
         sys.stderr.write(
@@ -257,6 +280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return proc.returncode
 
     review_text = proc.stdout.strip() or proc.stderr.strip()
+    actual_model = extract_reviewer_model(proc.stderr, proc.stdout, requested_model=args.model)
+    finding_counts = count_review_findings(review_text)
     summary = args.summary.strip() if args.summary else summarize_review_output(review_text)
 
     if args.uncommitted:
@@ -275,11 +300,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload: dict[str, Any] = {
         "tool": "codex-cli",
         "head_sha": head_sha,
+        "merge_base_sha": merge_base_sha,
         "branch": branch,
         "scope": scope,
         "base_ref": base_ref if base_mode else None,
         "clean_tree": clean_tree,
-        "model": args.model,
+        "model": actual_model,
+        "finding_counts": finding_counts,
         "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "summary": summary,
         "output": review_text[:MAX_STORED_OUTPUT_CHARS],
@@ -290,9 +317,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if clean_tree
         else " (WARNUNG: Arbeitskopie war dirty – `pr_link.py` übernimmt nur saubere Reviews)"
     )
+    model_hint = f" | Modell: `{actual_model}`" if actual_model else ""
     sys.stderr.write(
-        f"[local-review] Ergebnis gespeichert in `{state_path}` | Zusammenfassung: {summary}"
-        f"{dirty_hint}\n"
+        f"[local-review] Ergebnis gespeichert in `{state_path}`{model_hint} | "
+        f"Zusammenfassung: {summary}{dirty_hint}\n"
     )
     return 0
 

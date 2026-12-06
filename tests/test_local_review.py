@@ -27,6 +27,10 @@ def _make_stub_codex(
     review_exit: int = 0,
 ) -> tuple[Path, Path]:
     log_file = tmp_path / "codex_calls.log"
+    stdout_file = tmp_path / "codex_stdout.txt"
+    stderr_file = tmp_path / "codex_stderr.txt"
+    stdout_file.write_text(review_stdout, encoding="utf-8")
+    stderr_file.write_text(review_stderr, encoding="utf-8")
     stub = tmp_path / "codex-stub"
     login_rc = 0 if logged_in else 1
     login_out = "Logged in using ChatGPT" if logged_in else "Not logged in"
@@ -37,9 +41,9 @@ def _make_stub_codex(
         f'  printf "%s\\n" "{login_out}"\n'
         f"  exit {login_rc}\n"
         "fi\n"
-        f'printf "%s\\n" {json.dumps(review_stdout)}\n'
-        + (f'printf "%s\\n" {json.dumps(review_stderr)} >&2\n' if review_stderr else "")
-        + f"exit {review_exit}\n",
+        f'cat "{stdout_file}"\n'
+        f'cat "{stderr_file}" >&2\n'
+        f"exit {review_exit}\n",
         encoding="utf-8",
     )
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -72,6 +76,8 @@ def test_build_codex_review_cmd_modes() -> None:
         "review",
         "-c",
         'model="gpt-5.4"',
+        "-c",
+        'review_model="gpt-5.4"',
         "--base",
         "main",
     ]
@@ -100,6 +106,18 @@ def test_summarize_review_output_extracts_clean_and_finding_summaries() -> None:
     assert "RISIKO=1" in summary
     assert "chown schlägt fehl" in summary
 
+    # Regressionstest (P1): „no issues“-Phrase zusammen mit `[P1]`-Finding darf NIE clean melden!
+    mixed_with_codex_priority = (
+        "There are no issues with the tests, but deployment may fail.\n\n"
+        "Full review comments:\n\n"
+        "- [P1] Keep the guard — /repo/a.yml:3-4\n"
+        "  **Blocker:** Deployment can fail.\n"
+    )
+    mixed_summary = lr.summarize_review_output(mixed_with_codex_priority)
+    assert "0 Blocker" not in mixed_summary
+    assert "P1=1" in mixed_summary
+    assert "BLOCKER=1" in mixed_summary
+
 
 def test_local_review_rejects_when_codex_not_logged_in_negative(
     tmp_path: Path,
@@ -126,11 +144,13 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
         tmp_path,
         logged_in=True,
         review_stdout="Alles geprüft – keine Findings im Diff.",
+        review_stderr="OpenAI Codex v0.114.0\nmodel: gpt-5.4-codex\n",
     )
     monkeypatch.chdir(feature_repo)
     head_sha = _git(feature_repo, "rev-parse", "HEAD")
+    merge_base_sha = _git(feature_repo, "merge-base", "origin/main", "HEAD")
 
-    # 1. Sauberer --base-Lauf schreibt .git/local-review.json und pr_link übernimmt es automatisch
+    # 1. Sauberer --base-Lauf schreibt .git/local-review.json inkl. Modell + Merge-Base
     rc = lr.main(["--codex-bin", str(stub)])
     assert rc == 0
     capsys.readouterr()
@@ -139,6 +159,8 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     assert state_file.is_file()
     state = json.loads(state_file.read_text(encoding="utf-8"))
     assert state["head_sha"] == head_sha
+    assert state["merge_base_sha"] == merge_base_sha
+    assert state["model"] == "gpt-5.4-codex"
     assert state["clean_tree"] is True
     assert state["scope"] == "base:origin/main"
     assert "review --base origin/main" in log_file.read_text(encoding="utf-8")
@@ -156,8 +178,18 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     )
     assert rc_pr == 0
     body = capsys.readouterr().out
-    assert f"Codex CLI lokal (`{head_sha[:8]}`, `base:origin/main`)" in body
+    assert f"Codex CLI lokal (`{head_sha[:8]}`, `base:origin/main`, `gpt-5.4-codex`)" in body
     assert "keine Findings" in body
+
+    # 1b. Regressionstest (P2): Abweichende Merge-Base (z. B. lokales main != origin/main)
+    evidence_bad_mb, warning_bad_mb = pl.load_local_review_evidence(
+        feature_repo / ".git",
+        head_sha=head_sha,
+        base_branch="main",
+        expected_merge_base="deadbeef" * 5,
+    )
+    assert evidence_bad_mb is None
+    assert warning_bad_mb is not None and "Merge-Base" in warning_bad_mb
 
     # 2. Negativtest: Neuer Commit macht gespeichertes Review stale -> pr_link darf es NICHT nutzen
     (feature_repo / "docs" / "notes.md").write_text("Nachtrag.\n", encoding="utf-8")

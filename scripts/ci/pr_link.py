@@ -65,6 +65,7 @@ def load_local_review_evidence(
     *,
     head_sha: str,
     base_branch: str,
+    expected_merge_base: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Lädt ein aktuelles, sauberes lokales Codex-Review aus `.git/local-review.json`."""
     state_path = git_dir / _LOCAL_REVIEW_STATE_FILE
@@ -104,11 +105,24 @@ def load_local_review_evidence(
             "– nicht automatisch übernommen.",
         )
 
+    recorded_mb = str(data.get("merge_base_sha") or "").strip().lower()
+    if expected_merge_base and (
+        not recorded_mb or recorded_mb != expected_merge_base.strip().lower()
+    ):
+        return (
+            None,
+            f"Hinweis: Lokales Review hatte Merge-Base `{recorded_mb[:8] or '?'}` "
+            f"statt `origin/{base_branch}` (`{expected_merge_base[:8]}`) "
+            "– nicht automatisch übernommen.",
+        )
+
     summary = str(data.get("summary", "")).strip()
     if not summary:
         return None, "Hinweis: Lokales Review enthält keine Zusammenfassung – ignoriert."
 
-    return f"Codex CLI lokal (`{current_sha[:8]}`, `{scope}`): {summary}", None
+    model = str(data.get("model") or "").strip()
+    model_part = f", `{model}`" if model else ""
+    return f"Codex CLI lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
 
 
 def _try_load_repo_local_review(
@@ -130,6 +144,13 @@ def _try_load_repo_local_review(
             text=True,
             check=True,
         ).stdout.strip()
+        merge_base = subprocess.run(
+            ["git", "merge-base", f"origin/{base_branch}", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
     except OSError, subprocess.CalledProcessError:
         return None, None
 
@@ -137,7 +158,12 @@ def _try_load_repo_local_review(
     git_dir = Path(raw_git_dir)
     if not git_dir.is_absolute():
         git_dir = (base_dir / git_dir).resolve()
-    return load_local_review_evidence(git_dir, head_sha=head_sha, base_branch=base_branch)
+    return load_local_review_evidence(
+        git_dir,
+        head_sha=head_sha,
+        base_branch=base_branch,
+        expected_merge_base=merge_base,
+    )
 
 
 def build_pr_body(
