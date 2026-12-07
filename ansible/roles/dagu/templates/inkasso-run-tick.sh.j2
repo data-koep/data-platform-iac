@@ -17,12 +17,18 @@ if ! flock -n 9; then
   exit 3
 fi
 
-IFS='' read -r -d '' RESOLVE_STICHTAG_PY <<'PY' || true
+IFS='' read -r -d '' RESOLVE_STICHTAGE_PY <<'PY' || true
+from datetime import timedelta
 import os
 import sys
 import psycopg
 
 tz = os.environ.get("TZ", "Europe/Berlin")
+max_days = int(os.environ.get("INKASSO_MAX_CATCHUP_DAYS", "31"))
+if max_days < 1:
+    print("Fehler: INKASSO_MAX_CATCHUP_DAYS muss >= 1 sein.", file=sys.stderr)
+    sys.exit(2)
+
 with psycopg.connect(
     host=os.environ["INKASSO_PG_HOST"],
     port=int(os.environ["INKASSO_PG_PORT"]),
@@ -47,32 +53,44 @@ with psycopg.connect(
             sys.exit(2)
 
         cur.execute(
-            "SELECT MAX(stichtag) FROM inkasso.simulator_laeufe "
-            "WHERE modus = 'tick' AND status = 'completed' "
-            "AND (beendet_am AT TIME ZONE %s)::date = (now() AT TIME ZONE %s)::date",
-            (tz, tz),
-        )
-        today_row = cur.fetchone()
-        if today_row and today_row[0] is not None:
-            print(today_row[0].isoformat())
-            sys.exit(0)
-
-        cur.execute(
-            "SELECT (MAX(stichtag) + INTERVAL '1 day')::date "
+            "SELECT MAX(stichtag), (now() AT TIME ZONE %s)::date "
             "FROM inkasso.simulator_laeufe "
-            "WHERE status = 'completed' AND modus IN ('bulk_init', 'tick')"
+            "WHERE status = 'completed' AND modus IN ('bulk_init', 'tick')",
+            (tz,),
         )
-        next_row = cur.fetchone()
-        if not next_row or next_row[0] is None:
+        state_row = cur.fetchone()
+        if not state_row or state_row[0] is None or state_row[1] is None:
             print(
-                "Fehler: Konnte naechsten Stichtag nicht bestimmen.",
+                "Fehler: Konnte letzten Stichtag oder lokales Datum nicht bestimmen.",
                 file=sys.stderr,
             )
             sys.exit(2)
-        print(next_row[0].isoformat())
+
+        last_stichtag, today_local = state_row
+        if last_stichtag >= today_local:
+            print(
+                f"Idempotenter No-Op: Stichtag {last_stichtag.isoformat()} ist bereits aktuell "
+                f"(heute: {today_local.isoformat()}).",
+                file=sys.stderr,
+            )
+            sys.exit(0)
+
+        next_day = last_stichtag + timedelta(days=1)
+        end_day = min(today_local, next_day + timedelta(days=max_days - 1))
+        if today_local > end_day:
+            print(
+                f"Hinweis: Catchup auf {max_days} Tage gedeckelt "
+                f"({next_day.isoformat()}..{end_day.isoformat()}; offen bis {today_local.isoformat()}).",
+                file=sys.stderr,
+            )
+
+        day = next_day
+        while day <= end_day:
+            print(day.isoformat())
+            day += timedelta(days=1)
 PY
 
-stichtag="$(
+stichtage_raw="$(
   docker run --rm \
     --user 1000:1000 \
     --read-only \
@@ -83,23 +101,32 @@ stichtag="$(
     --network "{{ dagu_docker_network }}" \
     --env-file "{{ dagu_inkasso_stack_dir }}/.env.ro" \
     -e "TZ={{ dagu_timezone }}" \
+    -e "INKASSO_MAX_CATCHUP_DAYS={{ dagu_tick_max_catchup_days | int }}" \
     -e "INKASSO_PG_HOST={{ dagu_inkasso_pg_host }}" \
     -e "INKASSO_PG_PORT={{ dagu_inkasso_pg_port }}" \
     --entrypoint python \
     "{{ dagu_inkasso_sim_image }}" \
-    -c "${RESOLVE_STICHTAG_PY}"
+    -c "${RESOLVE_STICHTAGE_PY}"
 )"
 
-if [[ ! "${stichtag}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-  echo "Fehler: Ungueltiger Stichtag ermittelt: '${stichtag}'" >&2
-  exit 2
+if [[ -z "${stichtage_raw}" ]]; then
+  exit 0
 fi
 
-docker compose \
-  --project-directory "{{ dagu_inkasso_stack_dir }}" \
-  --env-file /dev/null \
-  -f "{{ dagu_inkasso_stack_dir }}/compose.yml" \
-  --profile sim \
-  run --rm --no-deps \
-  inkasso-sim \
-  tick --stichtag "${stichtag}"
+mapfile -t stichtage <<< "${stichtage_raw}"
+
+for stichtag in "${stichtage[@]}"; do
+  if [[ ! "${stichtag}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    echo "Fehler: Ungueltiger Stichtag ermittelt: '${stichtag}'" >&2
+    exit 2
+  fi
+
+  docker compose \
+    --project-directory "{{ dagu_inkasso_stack_dir }}" \
+    --env-file /dev/null \
+    -f "{{ dagu_inkasso_stack_dir }}/compose.yml" \
+    --profile sim \
+    run --rm --no-deps \
+    inkasso-sim \
+    tick --stichtag "${stichtag}"
+done

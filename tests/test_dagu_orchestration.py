@@ -2555,3 +2555,200 @@ def test_ansible_role_check_mode_reports_binary_drift_and_stale_dags(tmp_path: P
     assert not unstarted_unit.exists(), (
         "Bei fehlgeschlagener Funnel-Bereinigung darf dagu.service nicht angelegt/gestartet werden"
     )
+
+
+def _extract_resolve_stichtage_py(rendered_script: str) -> str:
+    match = re.search(
+        r"RESOLVE_STICHTAGE_PY\s*<<'PY'\s*\|\|\s*true\n(.*?)\nPY\n",
+        rendered_script,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "RESOLVE_STICHTAGE_PY-Block fehlt in inkasso-run-tick.sh.j2"
+    return match.group(1)
+
+
+def _write_fake_psycopg(pkg_dir: Path) -> None:
+    (pkg_dir / "psycopg.py").write_text(
+        "from datetime import date\n"
+        "import os\n\n"
+        "class _FakeCursor:\n"
+        "    def __init__(self):\n"
+        "        self._step = 0\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *_a):\n"
+        "        return False\n"
+        "    def execute(self, _sql, _params=None):\n"
+        "        self._step += 1\n"
+        "    def fetchone(self):\n"
+        "        if self._step == 1:\n"
+        "            return (os.environ.get('FAKE_BULK_INIT', '1') == '1',)\n"
+        "        last_s = os.environ.get('FAKE_LAST_STICHTAG', '')\n"
+        "        today_s = os.environ.get('FAKE_TODAY', '')\n"
+        "        return (\n"
+        "            date.fromisoformat(last_s) if last_s else None,\n"
+        "            date.fromisoformat(today_s) if today_s else None,\n"
+        "        )\n\n"
+        "class _FakeConn:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *_a):\n"
+        "        return False\n"
+        "    def cursor(self):\n"
+        "        return _FakeCursor()\n\n"
+        "def connect(**_kwargs):\n"
+        "    return _FakeConn()\n",
+        encoding="utf-8",
+    )
+
+
+def test_tick_wrapper_catchup_resolver_logic(tmp_path: Path) -> None:
+    rendered = _render_role_template(DAGU_ROLE_DIR, "inkasso-run-tick.sh.j2")
+    py_snippet = _extract_resolve_stichtage_py(rendered)
+    _write_fake_psycopg(tmp_path)
+
+    def _run_resolver(
+        *,
+        last_stichtag: str,
+        today: str,
+        max_days: str = "31",
+        bulk_init: str = "1",
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "INKASSO_PG_HOST": "inkasso-pg",
+            "INKASSO_PG_PORT": "5432",
+            "INKASSO_MAX_CATCHUP_DAYS": max_days,
+            "FAKE_BULK_INIT": bulk_init,
+            "FAKE_LAST_STICHTAG": last_stichtag,
+            "FAKE_TODAY": today,
+        }
+        return subprocess.run(
+            [sys.executable, "-c", py_snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Normalbetrieb: genau 1 Folgetag
+    res_one = _run_resolver(last_stichtag="2026-12-06", today="2026-12-07")
+    assert res_one.returncode == 0, res_one.stderr
+    assert res_one.stdout.splitlines() == ["2026-12-07"]
+
+    # 2. 14 Tage Offline: lueckenlos 14 Tage bis heute
+    res_14 = _run_resolver(last_stichtag="2026-11-23", today="2026-12-07")
+    assert res_14.returncode == 0, res_14.stderr
+    days_14 = res_14.stdout.splitlines()
+    assert len(days_14) == 14
+    assert days_14[0] == "2026-11-24"
+    assert days_14[-1] == "2026-12-07"
+
+    # 3. Deckel greift bei grossem Rueckstand
+    res_cap = _run_resolver(last_stichtag="2026-01-03", today="2026-12-07", max_days="5")
+    assert res_cap.returncode == 0, res_cap.stderr
+    assert res_cap.stdout.splitlines() == [
+        "2026-01-04",
+        "2026-01-05",
+        "2026-01-06",
+        "2026-01-07",
+        "2026-01-08",
+    ]
+    assert "gedeckelt" in res_cap.stderr
+
+    # 4. Idempotenter No-Op wenn Stichtag bereits aktuell
+    res_noop = _run_resolver(last_stichtag="2026-12-07", today="2026-12-07")
+    assert res_noop.returncode == 0, res_noop.stderr
+    assert res_noop.stdout == ""
+    assert "Idempotenter No-Op" in res_noop.stderr
+
+    # 5. Fail-Fast ohne abgeschlossenen bulk_init
+    res_no_init = _run_resolver(last_stichtag="2026-12-06", today="2026-12-07", bulk_init="0")
+    assert res_no_init.returncode == 2
+    assert "bulk_init" in res_no_init.stderr
+
+    # 6. Fail-Fast bei ungueltigem max_days
+    res_bad_cap = _run_resolver(last_stichtag="2026-12-06", today="2026-12-07", max_days="0")
+    assert res_bad_cap.returncode == 2
+
+
+def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
+    stack_dir = tmp_path / "inkasso"
+    stack_dir.mkdir()
+    lock_file = tmp_path / "inkasso-run-tick.lock"
+    rendered = _render_role_template(
+        DAGU_ROLE_DIR,
+        "inkasso-run-tick.sh.j2",
+        extra_vars={
+            "dagu_inkasso_stack_dir": str(stack_dir),
+            "dagu_tick_lock_file": str(lock_file),
+            "dagu_docker_config_dir": str(tmp_path / "docker-config"),
+            "dagu_tick_max_catchup_days": 31,
+        },
+    )
+    wrapper_path = tmp_path / "inkasso-run-tick"
+    wrapper_path.write_text(rendered, encoding="utf-8")
+    wrapper_path.chmod(0o755)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "compose_calls.log"
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "run" ]]; then\n'
+        '  if [[ "${FAKE_DOCKER_RUN_FAIL:-0}" == "1" ]]; then\n'
+        '    echo "simulated resolver error" >&2\n'
+        "    exit 2\n"
+        "  fi\n"
+        '  printf "%s" "${FAKE_DATES:-}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "compose" ]]; then\n'
+        f'  printf "%s\\n" "$*" >> "{calls_log}"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    # 1. Drei Tage Catchup -> exakt 3 serielle compose-tick-Aufrufe
+    res_3 = subprocess.run(
+        [str(wrapper_path)],
+        env={**base_env, "FAKE_DATES": "2026-12-05\n2026-12-06\n2026-12-07\n"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_3.returncode == 0, res_3.stderr
+    logged = calls_log.read_text(encoding="utf-8").splitlines()
+    assert len(logged) == 3
+    assert logged[0].endswith("inkasso-sim tick --stichtag 2026-12-05")
+    assert logged[1].endswith("inkasso-sim tick --stichtag 2026-12-06")
+    assert logged[2].endswith("inkasso-sim tick --stichtag 2026-12-07")
+
+    # 2. Idempotenter No-Op (leere Liste) -> 0 compose-Aufrufe, Exit 0
+    calls_log.unlink()
+    res_noop = subprocess.run(
+        [str(wrapper_path)],
+        env={**base_env, "FAKE_DATES": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_noop.returncode == 0, res_noop.stderr
+    assert not calls_log.exists()
+
+    # 3. Resolver-Fehler -> fail-closed, 0 compose-Aufrufe
+    res_fail = subprocess.run(
+        [str(wrapper_path)],
+        env={**base_env, "FAKE_DOCKER_RUN_FAIL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode == 2
+    assert not calls_log.exists()

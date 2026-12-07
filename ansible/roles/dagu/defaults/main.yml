@@ -63,3 +63,4 @@ dagu_inkasso_sim_image: "homelab-inkasso-sim:0.1.0"
 dagu_docker_network: "{{ docker_network | default('de-platform') }}"
 dagu_inkasso_pg_host: "inkasso-pg"
 dagu_inkasso_pg_port: 5432
+dagu_tick_max_catchup_days: 31

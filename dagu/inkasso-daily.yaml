@@ -1,6 +1,6 @@
 # MANAGED BY ANSIBLE
 name: inkasso-daily
-description: Taeglicher Inkasso-Simulator-Tick mit anschliessender Read-Only-DQ-Pruefung (VM 103).
+description: Taeglicher Inkasso-Simulator-Tick (inkl. Kalender-Catchup bis heute) mit anschliessender Read-Only-DQ-Pruefung (VM 103).
 schedule: "15 3 * * *"
 queue: inkasso
 overlap_policy: skip
