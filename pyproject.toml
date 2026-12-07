@@ -74,8 +74,8 @@ explicit_package_bases = true
 mypy_path = ["tests", "stacks/analytics", "scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
+testpaths = ["tests", "stacks/analytics/test_bronze.py"]
+pythonpath = ["tests", "stacks/analytics", "scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
 addopts = "-ra --strict-markers"
 markers = [
   "pg_integration: Echte PostgreSQL-18-Integrationstests (Schema, Constraints, Rollen, COPY)",
