@@ -32,6 +32,8 @@ PII = {
 }
 TYPES = {
     "bigint": "BIGINT",
+    "character varying": "VARCHAR",
+    "smallint": "SMALLINT",
     "integer": "INTEGER",
     "text": "VARCHAR",
     "character": "VARCHAR",
@@ -60,9 +62,13 @@ def read_table(
         ORDER BY ordinal_position""",
         (table,),
     )
+    metadata = cur.fetchall()
+    for name, typ, _, _ in metadata:
+        if typ != "numeric" and typ not in TYPES:
+            raise ValueError(f"Unbekannter Quelltyp {typ} in {table}.{name}")
     columns = {
         name: f"DECIMAL({p},{s})" if typ == "numeric" else TYPES[typ]
-        for name, typ, p, s in cur.fetchall()
+        for name, typ, p, s in metadata
     }
     # Unstrukturierte Freitexte werden für die Analytik nicht benötigt.
     for field in (
@@ -118,10 +124,9 @@ def scrub_history(db: duckdb.DuckDBPyConnection, days: list[Path]) -> None:
                 "CREATE OR REPLACE TEMP VIEW raw AS FROM read_parquet("
                 "getvariable('source_file'), hive_partitioning=false)"
             )
-            col = "schuldner_nr" if table == "schuldner" else "strasse"
+            remaining = " OR ".join(f"{col} IS NOT NULL" for col in PII[table])
             if db.execute(
-                f"SELECT count(*) FROM raw JOIN erased_ids ON schuldner_id=id "
-                f"WHERE {col} IS NOT NULL"
+                f"SELECT count(*) FROM raw JOIN erased_ids ON schuldner_id=id WHERE {remaining}"
             ).fetchall()[0][0]:
                 tmp = path.with_suffix(".pending")
                 db.execute(
@@ -203,6 +208,8 @@ def export_day(requested: date | None = None) -> None:
             for table, key in KEYS.items():
                 read_table(cur, db, table, Path(work) / "source.csv", erased)
                 row_counts[table] = db.execute("SELECT count(*) FROM raw").fetchall()[0][0]
+                if table == "akten" and row_counts[table] != n_cases:
+                    raise ValueError("Bronze-Akten weichen von OLTP ab")
                 if table == "forderungen":
                     total = db.execute("""SELECT coalesce(sum(ursprungsbetrag_eur
                         + verzugszinsen_eur
