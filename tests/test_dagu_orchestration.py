@@ -2668,9 +2668,12 @@ def test_tick_wrapper_catchup_resolver_logic(tmp_path: Path) -> None:
     assert res_no_init.returncode == 2
     assert "bulk_init" in res_no_init.stderr
 
-    # 6. Fail-Fast bei ungueltigem max_days
-    res_bad_cap = _run_resolver(last_stichtag="2026-12-06", today="2026-12-07", max_days="0")
-    assert res_bad_cap.returncode == 2
+    # 6. Fail-Fast bei ungueltigem max_days (< 2 kann keinen Rueckstand abbauen)
+    for invalid_cap in ("0", "1"):
+        res_bad_cap = _run_resolver(
+            last_stichtag="2026-12-06", today="2026-12-07", max_days=invalid_cap
+        )
+        assert res_bad_cap.returncode == 2
 
 
 def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
@@ -2707,6 +2710,10 @@ def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
         "fi\n"
         'if [[ "$1" == "compose" ]]; then\n'
         f'  printf "%s\\n" "$*" >> "{calls_log}"\n'
+        '  if [[ -n "${FAKE_COMPOSE_FAIL_ON:-}" && "$*" == *"${FAKE_COMPOSE_FAIL_ON}"* ]]; then\n'
+        '    echo "simulated tick failure on ${FAKE_COMPOSE_FAIL_ON}" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
         "  exit 0\n"
         "fi\n"
         "exit 99\n",
@@ -2752,3 +2759,21 @@ def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
     )
     assert res_fail.returncode == 2
     assert not calls_log.exists()
+
+    # 4. Fehler mitten im Catchup (Tag 2 schlaegt fehl) -> fail-fast, Tag 3 wird nicht gestartet
+    res_mid_fail = subprocess.run(
+        [str(wrapper_path)],
+        env={
+            **base_env,
+            "FAKE_DATES": "2026-12-05\n2026-12-06\n2026-12-07\n",
+            "FAKE_COMPOSE_FAIL_ON": "2026-12-06",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_mid_fail.returncode == 1
+    mid_logged = calls_log.read_text(encoding="utf-8").splitlines()
+    assert len(mid_logged) == 2
+    assert mid_logged[0].endswith("inkasso-sim tick --stichtag 2026-12-05")
+    assert mid_logged[1].endswith("inkasso-sim tick --stichtag 2026-12-06")

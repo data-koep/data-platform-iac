@@ -25,8 +25,8 @@ import psycopg
 
 tz = os.environ.get("TZ", "Europe/Berlin")
 max_days = int(os.environ.get("INKASSO_MAX_CATCHUP_DAYS", "31"))
-if max_days < 1:
-    print("Fehler: INKASSO_MAX_CATCHUP_DAYS muss >= 1 sein.", file=sys.stderr)
+if max_days < 2:
+    print("Fehler: INKASSO_MAX_CATCHUP_DAYS muss >= 2 sein.", file=sys.stderr)
     sys.exit(2)
 
 with psycopg.connect(
