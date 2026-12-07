@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# MANAGED BY ANSIBLE
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+  exit 2
+fi
+export DOCKER_CONFIG="{{ dagu_docker_config_dir }}"
+cd "{{ dagu_inkasso_stack_dir }}"
+data="{{ data_root | default('/srv/data') }}/analytics"
+code="{{ stacks_root | default('/opt/stacks') }}/analytics"
+image="homelab-inkasso-analytics:0.1.0"
+opts=(--rm --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true
+  --tmpfs /tmp:size=256m --memory 5g
+  -e INKASSO_ANALYTICS_ROOT=/data -e "INKASSO_DUCKDB_MEMORY_LIMIT=${INKASSO_DUCKDB_MEMORY_LIMIT:-3GB}"
+  -v "$data:/data" -v "$code:/opt/analytics:ro")
+docker run "${opts[@]}" --network "{{ dagu_docker_network }}" \
+  --env-file "{{ dagu_inkasso_stack_dir }}/.env.ro" \
+  -e "INKASSO_PG_HOST={{ dagu_inkasso_pg_host }}" -e "INKASSO_PG_PORT={{ dagu_inkasso_pg_port }}" \
+  "$image" python /opt/analytics/measure.py export
+exec docker run "${opts[@]}" --network none \
+  -e DBT_TARGET_PATH=/tmp/target -e DBT_LOG_PATH=/tmp/logs \
+  "$image" python /opt/analytics/measure.py dbt

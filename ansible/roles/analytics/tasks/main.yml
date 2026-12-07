@@ -1,0 +1,62 @@
+---
+- name: Verzeichnisse für Analytics anlegen
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ analytics_install_dir }}"
+    - "{{ analytics_install_dir }}/image"
+    - "{{ analytics_install_dir }}/dbt"
+    - "{{ analytics_install_dir }}/dbt/models"
+    - "{{ analytics_install_dir }}/dbt/macros"
+    - "{{ analytics_install_dir }}/dbt/tests"
+
+- name: Schreibbares Analytics-Datenverzeichnis für Container-UID anlegen
+  ansible.builtin.file:
+    path: "{{ analytics_data_dir }}"
+    owner: "1000"
+    group: "1000"
+    mode: "0700"
+    state: directory
+
+- name: Reproduzierbaren Image-Kontext installieren
+  ansible.builtin.copy:
+    src: "{{ analytics_src }}/{{ item }}"
+    dest: "{{ analytics_install_dir }}/image/{{ item }}"
+    mode: "0644"
+  loop: [Dockerfile, requirements.lock]
+
+- name: Installiertes Analytics-Image prüfen
+  ansible.builtin.command: docker image ls --quiet homelab-inkasso-analytics:0.1.0
+  register: analytics_image_id
+  changed_when: false
+  check_mode: false
+
+- name: Analytics-Werkzeugkette bauen
+  ansible.builtin.command:
+    argv: [docker, build, --quiet, --tag, "homelab-inkasso-analytics:0.1.0", "{{ analytics_install_dir }}/image"]
+  register: analytics_build
+  changed_when: analytics_image_id.stdout != (analytics_build.stdout | default("") | regex_replace("^sha256:", ""))[:12]
+
+- name: Analytics-Laufzeitskripte installieren
+  ansible.builtin.copy:
+    src: "{{ analytics_src }}/{{ item }}"
+    dest: "{{ analytics_install_dir }}/{{ item }}"
+    mode: "0644"
+
+  loop: [bronze.py, measure.py]
+
+- name: Lokales dbt-Projekt aus Git installieren
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ analytics_install_dir }}/dbt/{{ item | relpath(analytics_project) }}"
+    mode: "0644"
+  with_fileglob:
+    - "{{ analytics_project }}/*.yml"
+    - "{{ analytics_project }}/models/*.sql"
+    - "{{ analytics_project }}/models/*.yml"
+    - "{{ analytics_project }}/macros/*.sql"
+    - "{{ analytics_project }}/tests/*.sql"

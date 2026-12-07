@@ -1,0 +1,5 @@
+---
+analytics_src: "{{ playbook_dir }}/../stacks/analytics"
+analytics_project: "{{ playbook_dir }}/../dbt"
+analytics_install_dir: "{{ stacks_root }}/analytics"
+analytics_data_dir: "{{ data_root }}/analytics"

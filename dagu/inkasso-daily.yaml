@@ -4,7 +4,8 @@ description: Taeglicher Inkasso-Simulator-Tick (inkl. Kalender-Catchup bis heute
 schedule: "15 3 * * *"
 queue: inkasso
 overlap_policy: skip
-timeout_sec: 1800
+# Bis zu 31 serielle Tick-, DQ- und Analytics-Läufe pro Catch-up.
+timeout_sec: 21600
 hist_retention_days: 30
 steps:
   - name: inkasso-tick

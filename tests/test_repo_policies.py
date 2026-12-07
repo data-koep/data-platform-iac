@@ -929,3 +929,22 @@ def test_ansible_get_url_tasks_pin_checksum_and_negative(tmp_path: Path) -> None
         encoding="utf-8",
     )
     assert len(find_unpinned_get_url_tasks(tmp_path)) == 7
+
+
+def test_stage_two_quality_gate_is_mandatory() -> None:
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
+    job = workflow["jobs"]["postgres-integration"]
+
+    def enforced(steps: list[dict[str, Any]]) -> bool:
+        return any(
+            "python -m pytest -q stacks/analytics" in str(step.get("run", "")).splitlines()
+            and not step.get("continue-on-error")
+            and "if" not in step
+            for step in steps
+        )
+
+    assert enforced(job["steps"])
+    assert not enforced([{"run": "python -m pytest -q stacks/analytics || true"}])
+    assert not enforced(
+        [{"run": "python -m pytest -q stacks/analytics", "continue-on-error": True}]
+    )

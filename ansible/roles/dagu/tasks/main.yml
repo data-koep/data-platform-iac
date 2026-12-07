@@ -322,6 +322,14 @@
     group: "{{ dagu_root_group }}"
     mode: "0750"
 
+- name: Argumentfreien Inkasso-Analytics-Wrapper deployen
+  ansible.builtin.template:
+    src: inkasso-run-analytics.sh.j2
+    dest: "{{ dagu_wrapper_dir }}/inkasso-run-analytics"
+    owner: "{{ dagu_root_owner }}"
+    group: "{{ dagu_root_group }}"
+    mode: "0750"
+
 - name: Sudoers-Allowlist fuer Dagu-Wrapper deployen und mit visudo pruefen
   ansible.builtin.template:
     src: dagu-inkasso.sudoers.j2

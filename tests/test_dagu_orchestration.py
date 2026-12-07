@@ -1561,6 +1561,11 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
     # Laufzeit-Isolationstest: Wrapper aus Caller-CWD mit vergifteter `.env` starten
     stack_dir = tmp_path / "trusted_stack"
     stack_dir.mkdir()
+    for name in ("inkasso-run-dq", "inkasso-run-analytics"):
+        observer = tmp_path / name
+        observer.write_text('#!/bin/sh\ntest "${FAIL_OBSERVATION:-0}" = 0\n')
+        observer.chmod(0o755)
+
     lock_dir = tmp_path / "locks"
     lock_dir.mkdir()
     caller_cwd = tmp_path / "dagu_writable_cwd"
@@ -1587,6 +1592,7 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
         DAGU_ROLE_DIR,
         "inkasso-run-tick.sh.j2",
         extra_vars={
+            "dagu_wrapper_dir": str(tmp_path),
             "dagu_inkasso_stack_dir": str(stack_dir),
             "dagu_tick_lock_file": str(lock_dir / "tick.lock"),
             "dagu_docker_config_dir": str(tmp_path / "docker_cfg"),
@@ -2679,11 +2685,17 @@ def test_tick_wrapper_catchup_resolver_logic(tmp_path: Path) -> None:
 def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
     stack_dir = tmp_path / "inkasso"
     stack_dir.mkdir()
+    for name in ("inkasso-run-dq", "inkasso-run-analytics"):
+        observer = tmp_path / name
+        observer.write_text('#!/bin/sh\ntest "${FAIL_OBSERVATION:-0}" = 0\n')
+        observer.chmod(0o755)
+
     lock_file = tmp_path / "inkasso-run-tick.lock"
     rendered = _render_role_template(
         DAGU_ROLE_DIR,
         "inkasso-run-tick.sh.j2",
         extra_vars={
+            "dagu_wrapper_dir": str(tmp_path),
             "dagu_inkasso_stack_dir": str(stack_dir),
             "dagu_tick_lock_file": str(lock_file),
             "dagu_docker_config_dir": str(tmp_path / "docker-config"),
@@ -2747,6 +2759,15 @@ def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
         check=False,
     )
     assert res_noop.returncode == 0, res_noop.stderr
+    assert not calls_log.exists()
+
+    failed_observation = subprocess.run(
+        [str(wrapper_path)],
+        env={**base_env, "FAKE_DATES": "2026-12-05", "FAIL_OBSERVATION": "1"},
+        capture_output=True,
+        check=False,
+    )
+    assert failed_observation.returncode != 0
     assert not calls_log.exists()
 
     # 3. Resolver-Fehler -> fail-closed, 0 compose-Aufrufe

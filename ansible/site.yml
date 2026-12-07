@@ -10,5 +10,7 @@
       tags: [vm-base]
     - role: inkasso
       tags: [inkasso]
+    - role: analytics
+      tags: [analytics, dagu]
     - role: dagu
       tags: [dagu]
