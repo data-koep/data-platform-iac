@@ -1,0 +1,4 @@
+duckdb==2.0.1
+dbt-core==1.12.8
+dbt-duckdb==1.11.1
+psycopg[binary]==3.3.9
