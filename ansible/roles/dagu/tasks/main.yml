@@ -7,10 +7,15 @@
       - dagu_bind_port | string is match('^[0-9]+$')
       - (dagu_bind_port | int) >= 1024
       - (dagu_bind_port | int) <= 65535
+      - dagu_tick_max_catchup_days | string is match('^[0-9]+$')
+      - (dagu_tick_max_catchup_days | int) >= 2
+      - (dagu_tick_max_catchup_days | int) <= 366
     fail_msg: >-
       dagu_bind_host muss strikt eine Loopback-Adresse ohne Whitespace (127.0.0.1, ::1 oder
-      localhost) sein (kein unauthentifiziertes LAN-/Tailnet-HTTP; ADR 0001 / Issue #4) und
-      dagu_bind_port muss eine Ganzzahl im Bereich 1024..65535 sein.
+      localhost) sein (kein unauthentifiziertes LAN-/Tailnet-HTTP; ADR 0001 / Issue #4),
+      dagu_bind_port muss eine Ganzzahl im Bereich 1024..65535 und
+      dagu_tick_max_catchup_days eine Ganzzahl im Bereich 2..366 sein (mind. 2, damit der
+      taegliche Job Rueckstaende nach Offline-Tagen abbauen kann).
     quiet: true
 
 - name: Dagu Basic-Auth-Pflichtsecret pruefen
