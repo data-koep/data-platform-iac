@@ -1,0 +1,42 @@
+# MANAGED BY ANSIBLE
+unit_tests:
+  - name: teilzahlung_kosten_vor_zins_und_hauptforderung
+    model: fct_forderungskomponenten
+    given:
+      - input: ref('fct_tilgungen')
+        rows:
+          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: inkassoverguetung, betrag_eur: 49}
+          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: mahngebuehren, betrag_eur: 2}
+          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: verzugszinsen, betrag_eur: 0.50}
+    expect:
+      rows:
+        - {tilgungsart: inkassoverguetung, tilgungsrang: 1, getilgt: 49}
+        - {tilgungsart: mahngebuehren, tilgungsrang: 2, getilgt: 2}
+        - {tilgungsart: verzugszinsen, tilgungsrang: 3, getilgt: 0.50}
+  - name: gegenbuchung_im_folgemonat
+    model: fct_forderungskomponenten
+    given:
+      - input: ref('fct_tilgungen')
+        rows:
+          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: 100}
+          - {stichtag: '2026-02-04', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: 100}
+          - {stichtag: '2026-02-04', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: -100}
+    expect:
+      rows:
+        - {stichtag: '2026-01-31', getilgt: 100}
+        - {stichtag: '2026-02-04', getilgt: 0}
+  - name: tombstone_maskiert_jede_adressversion
+    model: dim_adresse_scd2
+    given:
+      - input: ref('stg_schuldner_adressen')
+        rows:
+          - {adresse_id: 1, schuldner_id: 1, ort: Bonn}
+          - {adresse_id: 2, schuldner_id: 1, ort: Berlin}
+          - {adresse_id: 3, schuldner_id: 2, ort: Ulm}
+      - input: ref('geloeschte_schuldner')
+        rows: [{schuldner_id: 1}]
+    expect:
+      rows:
+        - {adresse_id: 1, ort: null}
+        - {adresse_id: 2, ort: null}
+        - {adresse_id: 3, ort: Ulm}
