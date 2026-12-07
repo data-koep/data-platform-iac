@@ -9,6 +9,7 @@ dependencies = []
 dev = [
   "ansible-core>=2.18.0",
   "ansible-lint>=25.1.0",
+  "duckdb==2.0.1",
   "mypy>=1.15.0",
   "pip-audit>=2.9.0",
   "psycopg[binary]>=3.2.0",
@@ -46,6 +47,9 @@ known-first-party = [
 
 [tool.ruff.lint.per-file-ignores]
 # Pytest assertions und Hook-Subprocess-Aufrufe gegen lokale Repo-Skripte
+"stacks/analytics/test_*.py" = ["S101", "S603", "S607"]
+# Abfragen interpolieren nur statische Spaltennamen und interne SQL-Fragmente.
+"stacks/analytics/bronze.py" = ["S608"]
 "tests/**/*.py" = ["S101", "S603", "S607"]
 # Lokaler Git-Hook ruft fest kodierte git/uv-Kommandos ohne Shell auf und parst gestagtes .drawio-XML
 "scripts/hooks/pre-commit" = ["S314", "S603", "S607"]
@@ -67,7 +71,7 @@ python_version = "3.14"
 strict = true
 warn_unreachable = true
 explicit_package_bases = true
-mypy_path = ["scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
+mypy_path = ["tests", "stacks/analytics", "scripts", "scripts/hooks", "scripts/ci", "stacks/inkasso"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
