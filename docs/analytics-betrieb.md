@@ -11,10 +11,25 @@ Nach dem Apply vom synchronen `main` auf VM 103 die folgenden drei Läufe ausfü
 ```bash
 sudo flock -n /var/lib/inkasso-locks/inkasso-run-tick.lock bash -ec '
   runner=/usr/local/sbin/inkasso-run-analytics
+  goldstand() {
+    docker run --rm --network none --read-only --user 1000:1000 --cap-drop ALL \
+      --security-opt no-new-privileges:true --memory 2g --tmpfs /tmp:size=256m \
+      -v /srv/data/analytics:/data:ro homelab-inkasso-analytics:0.1.0 python -c \
+      "import duckdb
+db = duckdb.connect(\"/data/gold.duckdb\", read_only=True)
+for row in db.execute(\"SELECT stichtag, count(*), count(DISTINCT akte_id), sum(restbetrag_eur) FROM fct_akten_stichtag GROUP BY stichtag ORDER BY stichtag\").fetchall():
+    print(*row)
+    if row[1] != row[2]: raise SystemExit(1)"
+  }
   du -sb /srv/data/analytics
   INKASSO_DUCKDB_MEMORY_LIMIT=3GB "$runner"
+  vorher=$(goldstand)
+  echo "$vorher"
   INKASSO_DUCKDB_MEMORY_LIMIT=768MB "$runner"
   INKASSO_DUCKDB_MEMORY_LIMIT=3GB "$runner"
+  nachher=$(goldstand)
+  echo "$nachher"
+  test "$vorher" = "$nachher"
   du -sb /srv/data/analytics
 '
 ```
