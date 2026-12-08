@@ -171,6 +171,18 @@ jobs:
           PG_TEST_RO_PASSWORD: test_password_ro_ci_only
         run: uv run pytest -m pg_integration
 
+      - name: Analytics-Stufe 2 mit Mini-Fixture auf PostgreSQL 18
+        env:
+          PG_TEST_PORT: "5432"
+          PYTHONPATH: tests
+          DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/analytics"
+          uv pip install --python "$RUNNER_TEMP/analytics/bin/python" \
+            -r stacks/analytics/requirements.lock pytest==9.2.0 sqlfluff-templater-dbt==4.6.0
+          export PATH="$RUNNER_TEMP/analytics/bin:$PATH"
+          python -m pytest -q stacks/analytics
+
   gitleaks:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest

@@ -54,3 +54,7 @@ Kurze Meilenstein-Reflexionen (5–8 Zeilen pro abgeschlossenem Issue oder gezie
 - **Plattform- & Prozess-Erkenntnis:** In Issue #4 lief der lokale Cross-Model-Review-Loop 6 Runden, weil anfangs der GitHub-Issue-Body fehlte (`gh`-Output leer), ein echter Dagu-Startup-Blocker (`paths.wiki_dir` bei read-only `dags_dir`) erst in Runde 4 statt über einen frühen Binary-Smoke-Test auffiel und ab Runde 3 zunehmend theoretische Single-Node-Randfälle als P1/P2 gemeldet wurden.
 - **KI-Harness-Beobachtung:** Ohne expliziten Runden-Deckel und Systemmaßstab optimiert ein mehrstufiges Cross-Model-Review auf hypothetische Multi-Tenant-/Fremd-Service-Kantenfälle und erzeugt Guard-/Test-Bloat. Mit Pre-Review-Hygiene (vollständiger Issue-Body + Binary-Smoke-Test vor Runde 1), dem harten 3-Runden-Severity-Trichter (`P1`/`P2` → `P1`/reale Betriebs-`P2` → nur noch nachgewiesene `P1`) und der Regel **Homelab-Maßstab** in [AGENTS.md](../AGENTS.md) bleiben Findings streng auf reale VM-103-Risiken begrenzt.
 - **Nächste Hypothese:** In Issue #5 (DuckDB-/Parquet-Export & dbt) konvergiert jeder PR mit höchstens 2–3 lokalen Review-Runden bei deutlich weniger Guard-/Test-Churn.
+
+## 2026-12-08 – Review PR #31
+
+Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut dieselben Tagesstände zweimal und prüft die drei Datenqualitätsregeln mit gezielt beschädigten Mini-Fixtures. Das Storno wird an den historischen Salden geprüft.
