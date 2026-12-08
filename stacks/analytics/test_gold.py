@@ -15,7 +15,7 @@ from test_bronze import build_observed_days
 def test_gold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     build_observed_days(tmp_path, monkeypatch)
     subprocess.run(["dbt", "parse", "--project-dir", "dbt", "--profiles-dir", "dbt"], check=True)
-    subprocess.run(["sqlfluff", "lint", "dbt/models", "dbt/tests"], check=True)
+    subprocess.run(["sqlfluff", "lint", "dbt/models", "dbt/tests", "dbt/macros"], check=True)
     subprocess.run(
         ["dbt", "build", "--project-dir", "dbt", "--profiles-dir", "dbt"],
         check=True,
