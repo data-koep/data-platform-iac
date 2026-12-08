@@ -109,6 +109,14 @@ stichtage_raw="$(
     -c "${RESOLVE_STICHTAGE_PY}"
 )"
 
+# Der Tick-Lock umfasst auch DQ, Export und Gold-Build. Ein Retry sichert
+# den letzten abgeschlossenen Quellstand vor jeder weiteren Mutation.
+observe_day() {
+  "{{ dagu_wrapper_dir }}/inkasso-run-dq"
+  "{{ dagu_wrapper_dir }}/inkasso-run-analytics"
+}
+observe_day
+
 if [[ -z "${stichtage_raw}" ]]; then
   exit 0
 fi
@@ -129,4 +137,5 @@ for stichtag in "${stichtage[@]}"; do
     run --rm --no-deps \
     inkasso-sim \
     tick --stichtag "${stichtag}"
+  observe_day
 done

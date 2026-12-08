@@ -927,25 +927,10 @@ def check_dagu_dag_policy(dag_text: str, rel_path: str) -> list[str]:
             errors.append(
                 f"{rel_path}: Smoke-DAG darf ausschliesslich `inkasso-dq` (read-only) enthalten"
             )
-    else:
-        if "inkasso-tick" not in step_map:
-            errors.append(f"{rel_path}: Pflicht-Step `inkasso-tick` fehlt")
-        if "inkasso-dq" not in step_map:
-            errors.append(f"{rel_path}: Pflicht-Step `inkasso-dq` fehlt")
-        else:
-            raw_deps = step_map["inkasso-dq"].get("depends")
-            deps: list[str]
-            if isinstance(raw_deps, str):
-                deps = [raw_deps.strip()]
-            elif isinstance(raw_deps, list):
-                deps = [str(d).strip() for d in raw_deps]
-            else:
-                deps = []
-            if "inkasso-tick" not in deps:
-                errors.append(
-                    f"{rel_path} [inkasso-dq]: Explizite Abhaengigkeit "
-                    "`depends: [inkasso-tick]` fehlt"
-                )
+    elif set(step_map) != {"inkasso-tick"} or step_map["inkasso-tick"].get("command") != (
+        "sudo -n /usr/local/sbin/inkasso-run-tick"
+    ):
+        errors.append(f"{rel_path}: Tagesabschluss muss vollständig im Tick-Wrapper laufen")
 
     return errors
 
@@ -1314,10 +1299,6 @@ def test_dag_policy_positive_and_negative() -> None:
         "steps:\n"
         "  - name: inkasso-tick\n"
         "    command: sudo -n /usr/local/sbin/inkasso-run-tick\n"
-        "  - name: inkasso-dq\n"
-        "    command: sudo -n /usr/local/sbin/inkasso-run-dq\n"
-        "    depends:\n"
-        "      - inkasso-tick\n"
     )
     assert check_dagu_dag_policy(good_dag, "dagu/inkasso-daily.yaml") == []
 
@@ -1345,7 +1326,11 @@ def test_dag_policy_positive_and_negative() -> None:
             ),
             "dagu/x.yaml",
         ),
-        (good_dag.replace("    depends:\n      - inkasso-tick\n", ""), "dagu/x.yaml"),
+        (
+            good_dag
+            + "  - name: inkasso-dq\n    command: sudo -n /usr/local/sbin/inkasso-run-dq\n",
+            "dagu/x.yaml",
+        ),
         (good_dag + "    continue_on:\n      failure: true\n", "dagu/x.yaml"),
         (good_dag.replace('"15 3 * * *"', '"15 3 * *"'), "dagu/x.yaml"),
         (good_dag.replace('"15 3 * * *"', '"99 3 * * *"'), "dagu/x.yaml"),
@@ -1552,6 +1537,7 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
     for tpl_name, script_name in (
         ("inkasso-run-tick.sh.j2", "inkasso-run-tick"),
         ("inkasso-run-dq.sh.j2", "inkasso-run-dq"),
+        ("inkasso-run-analytics.sh.j2", "inkasso-run-analytics"),
     ):
         rendered = _render_role_template(DAGU_ROLE_DIR, tpl_name)
         errors = check_wrapper_script_policy(rendered, script_name)
@@ -1561,6 +1547,11 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
     # Laufzeit-Isolationstest: Wrapper aus Caller-CWD mit vergifteter `.env` starten
     stack_dir = tmp_path / "trusted_stack"
     stack_dir.mkdir()
+    for name in ("inkasso-run-dq", "inkasso-run-analytics"):
+        observer = tmp_path / name
+        observer.write_text('#!/bin/sh\ntest "${FAIL_OBSERVATION:-0}" = 0\n')
+        observer.chmod(0o755)
+
     lock_dir = tmp_path / "locks"
     lock_dir.mkdir()
     caller_cwd = tmp_path / "dagu_writable_cwd"
@@ -1587,6 +1578,7 @@ def test_ansible_role_wrapper_scripts_and_shellcheck(tmp_path: Path) -> None:
         DAGU_ROLE_DIR,
         "inkasso-run-tick.sh.j2",
         extra_vars={
+            "dagu_wrapper_dir": str(tmp_path),
             "dagu_inkasso_stack_dir": str(stack_dir),
             "dagu_tick_lock_file": str(lock_dir / "tick.lock"),
             "dagu_docker_config_dir": str(tmp_path / "docker_cfg"),
@@ -2679,11 +2671,17 @@ def test_tick_wrapper_catchup_resolver_logic(tmp_path: Path) -> None:
 def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
     stack_dir = tmp_path / "inkasso"
     stack_dir.mkdir()
+    for name in ("inkasso-run-dq", "inkasso-run-analytics"):
+        observer = tmp_path / name
+        observer.write_text('#!/bin/sh\ntest "${FAIL_OBSERVATION:-0}" = 0\n')
+        observer.chmod(0o755)
+
     lock_file = tmp_path / "inkasso-run-tick.lock"
     rendered = _render_role_template(
         DAGU_ROLE_DIR,
         "inkasso-run-tick.sh.j2",
         extra_vars={
+            "dagu_wrapper_dir": str(tmp_path),
             "dagu_inkasso_stack_dir": str(stack_dir),
             "dagu_tick_lock_file": str(lock_file),
             "dagu_docker_config_dir": str(tmp_path / "docker-config"),
@@ -2749,6 +2747,15 @@ def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
     assert res_noop.returncode == 0, res_noop.stderr
     assert not calls_log.exists()
 
+    failed_observation = subprocess.run(
+        [str(wrapper_path)],
+        env={**base_env, "FAKE_DATES": "2026-12-05", "FAIL_OBSERVATION": "1"},
+        capture_output=True,
+        check=False,
+    )
+    assert failed_observation.returncode != 0
+    assert not calls_log.exists()
+
     # 3. Resolver-Fehler -> fail-closed, 0 compose-Aufrufe
     res_fail = subprocess.run(
         [str(wrapper_path)],
@@ -2777,3 +2784,39 @@ def test_tick_wrapper_bash_catchup_loop_e2e(tmp_path: Path) -> None:
     assert len(mid_logged) == 2
     assert mid_logged[0].endswith("inkasso-sim tick --stichtag 2026-12-05")
     assert mid_logged[1].endswith("inkasso-sim tick --stichtag 2026-12-06")
+
+
+def test_analytics_wrapper_container_flow(tmp_path: Path) -> None:
+    script = tmp_path / "run"
+    script.write_text(
+        _render_role_template(
+            DAGU_ROLE_DIR,
+            "inkasso-run-analytics.sh.j2",
+            extra_vars={"dagu_inkasso_stack_dir": str(tmp_path)},
+        )
+    )
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\necho "$*" >> calls\nexit "${EXIT_STATUS:-0}"\n')
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    calls = tmp_path / "calls"
+    assert subprocess.run(["bash", str(script), "extra"], env=env).returncode == 2
+    assert not calls.exists()
+    assert subprocess.run(["bash", str(script)], env={**env, "EXIT_STATUS": "17"}).returncode == 17
+    assert len(calls.read_text().splitlines()) == 1
+    calls.unlink()
+    subprocess.run(["bash", str(script)], env=env, check=True)
+    export, build = calls.read_text().splitlines()
+    for call in (export, build):
+        for flag in (
+            "--user 1000:1000",
+            "--read-only",
+            "--cap-drop ALL",
+            "no-new-privileges:true",
+            "--memory 5g",
+        ):
+            assert flag in call
+    assert export.endswith("measure.py export") and ".env.ro" in export
+    assert (
+        build.endswith("measure.py dbt") and "--network none" in build and "--env-file" not in build
+    )

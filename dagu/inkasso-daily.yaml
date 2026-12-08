@@ -1,15 +1,12 @@
 # MANAGED BY ANSIBLE
 name: inkasso-daily
-description: Taeglicher Inkasso-Simulator-Tick (inkl. Kalender-Catchup bis heute) mit anschliessender Read-Only-DQ-Pruefung (VM 103).
+description: Kalender-Catch-up mit Tick, DQ und Analytics-Abschluss unter gemeinsamem Lock auf VM 103.
 schedule: "15 3 * * *"
 queue: inkasso
 overlap_policy: skip
-timeout_sec: 1800
+# Bis zu 31 serielle Tick-, DQ- und Analytics-Läufe pro Catch-up.
+timeout_sec: 21600
 hist_retention_days: 30
 steps:
   - name: inkasso-tick
     command: sudo -n /usr/local/sbin/inkasso-run-tick
-  - name: inkasso-dq
-    command: sudo -n /usr/local/sbin/inkasso-run-dq
-    depends:
-      - inkasso-tick
