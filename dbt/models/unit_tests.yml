@@ -50,3 +50,26 @@ unit_tests:
         - {adresse_id: 1, strasse: null, hausnummer: null, plz: null, ort: null}
         - {adresse_id: 2, strasse: null, hausnummer: null, plz: null, ort: null}
         - {adresse_id: 3, strasse: C, hausnummer: "3", plz: "89073", ort: Ulm}
+  - name: stornierte_forderung_hat_keine_aktiven_komponenten
+    model: fct_forderungen
+    given:
+      - input: ref('tagesabschluesse')
+        rows: [{stichtag: '2026-01-31'}]
+      - input: ref('stg_forderungen')
+        rows:
+          - {forderung_id: 2, stichtag: '2026-01-31', forderungsstatus: storniert,
+             ursprungsbetrag_eur: 100, inkassoverguetung_eur: 49, mahngebuehren_eur: 6, verzugszinsen_eur: 1}
+    expect:
+      rows:
+        - {forderung_id: 2, gesamt: 0, ursprungsbetrag_eur: 0, inkassoverguetung_eur: 0, mahngebuehren_eur: 0, verzugszinsen_eur: 0}
+  - name: haupttilgung_bei_offenen_zinsen_ist_verfrueht
+    model: tilgungsrang_verletzungen
+    given:
+      - input: ref('fct_forderungskomponenten')
+        rows:
+          - {forderung_id: 1, stichtag: '2026-01-30', tilgungsart: verzugszinsen, tilgungsrang: 3, offen: 1, getilgt: 0}
+          - {forderung_id: 1, stichtag: '2026-01-30', tilgungsart: hauptforderung, tilgungsrang: 4, offen: 100, getilgt: 0}
+          - {forderung_id: 1, stichtag: '2026-01-31', tilgungsart: verzugszinsen, tilgungsrang: 3, offen: 1, getilgt: 0}
+          - {forderung_id: 1, stichtag: '2026-01-31', tilgungsart: hauptforderung, tilgungsrang: 4, offen: 99, getilgt: 1}
+    expect:
+      rows: [{forderung_id: 1, stichtag: '2026-01-31', tilgungsart: hauptforderung}]
