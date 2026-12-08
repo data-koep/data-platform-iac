@@ -3,40 +3,50 @@ unit_tests:
   - name: teilzahlung_kosten_vor_zins_und_hauptforderung
     model: fct_forderungskomponenten
     given:
+      - input: ref('fct_forderungen')
+        rows:
+          - {stichtag: '2026-01-31', forderung_id: 1, inkassoverguetung_eur: 49,
+             mahngebuehren_eur: 2, verzugszinsen_eur: 1, ursprungsbetrag_eur: 100}
       - input: ref('fct_tilgungen')
         rows:
           - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: inkassoverguetung, betrag_eur: 49}
           - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: mahngebuehren, betrag_eur: 2}
           - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: verzugszinsen, betrag_eur: 0.50}
+          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: korrektur, betrag_eur: -1}
     expect:
       rows:
-        - {tilgungsart: inkassoverguetung, tilgungsrang: 1, getilgt: 49}
-        - {tilgungsart: mahngebuehren, tilgungsrang: 2, getilgt: 2}
-        - {tilgungsart: verzugszinsen, tilgungsrang: 3, getilgt: 0.50}
+        - {tilgungsart: inkassoverguetung, tilgungsrang: 1, getilgt: 49, offen: 0}
+        - {tilgungsart: mahngebuehren, tilgungsrang: 2, getilgt: 2, offen: 0}
+        - {tilgungsart: verzugszinsen, tilgungsrang: 3, getilgt: 0.50, offen: 0.50}
+        - {tilgungsart: hauptforderung, tilgungsrang: 4, getilgt: 0, offen: 100}
+        - {tilgungsart: korrektur, tilgungsrang: null, getilgt: -1, offen: 1}
   - name: gegenbuchung_im_folgemonat
-    model: fct_forderungskomponenten
+    model: int_aktensalden
     given:
-      - input: ref('fct_tilgungen')
+      - input: ref('stg_forderungen')
         rows:
-          - {stichtag: '2026-01-31', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: 100}
-          - {stichtag: '2026-02-04', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: 100}
-          - {stichtag: '2026-02-04', forderung_id: 1, tilgungsart: hauptforderung, betrag_eur: -100}
+          - {stichtag: '2026-01-31', akte_id: 102, forderung_id: 1, ursprungsbetrag_eur: 100,
+             inkassoverguetung_eur: 49, mahngebuehren_eur: 0, verzugszinsen_eur: 1}
+      - input: ref('stg_tilgungs_zuordnungen')
+        rows:
+          - {stichtag: '2026-01-31', forderung_id: 1, betrag_eur: 150}
+          - {stichtag: '2026-02-04', forderung_id: 1, betrag_eur: -150}
     expect:
       rows:
-        - {stichtag: '2026-01-31', getilgt: 100}
-        - {stichtag: '2026-02-04', getilgt: 0}
+        - {akte_id: 102, stichtag: '2026-01-31', gesamt: 150, getilgt: 150}
+        - {akte_id: 102, stichtag: '2026-02-04', gesamt: 150, getilgt: 0}
   - name: tombstone_maskiert_jede_adressversion
     model: dim_adresse_scd2
     given:
       - input: ref('stg_schuldner_adressen')
         rows:
-          - {adresse_id: 1, schuldner_id: 1, ort: Bonn}
-          - {adresse_id: 2, schuldner_id: 1, ort: Berlin}
-          - {adresse_id: 3, schuldner_id: 2, ort: Ulm}
+          - {adresse_id: 1, schuldner_id: 1, strasse: A, hausnummer: "1", plz: "01234", ort: Bonn}
+          - {adresse_id: 2, schuldner_id: 1, strasse: B, hausnummer: "2", plz: "02345", ort: Berlin}
+          - {adresse_id: 3, schuldner_id: 2, strasse: C, hausnummer: "3", plz: "89073", ort: Ulm}
       - input: ref('geloeschte_schuldner')
         rows: [{schuldner_id: 1}]
     expect:
       rows:
-        - {adresse_id: 1, ort: null}
-        - {adresse_id: 2, ort: null}
-        - {adresse_id: 3, ort: Ulm}
+        - {adresse_id: 1, strasse: null, hausnummer: null, plz: null, ort: null}
+        - {adresse_id: 2, strasse: null, hausnummer: null, plz: null, ort: null}
+        - {adresse_id: 3, strasse: C, hausnummer: "3", plz: "89073", ort: Ulm}

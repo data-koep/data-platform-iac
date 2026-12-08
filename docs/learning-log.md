@@ -58,3 +58,6 @@ Kurze Meilenstein-Reflexionen (5–8 Zeilen pro abgeschlossenem Issue oder gezie
 ## 2026-12-07 – Issue #5, CI-Stufe 2
 
 Die PostgreSQL-18-Mini-Fixture speist denselben Exporter wie Dagu. Sie deckt die Namenskollision zwischen Laufdatum und Partitionsdatum ab und prüft den Januar-Saldo nach der Februar-Gegenbuchung. Ein absichtlich fehlendes Parquet-Fragment muss das dbt-Gate rot machen. Der GB-Nachweis auf VM 103 steht aus.
+## 2026-12-08 – Review PR #31
+
+Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut dieselben Tagesstände zweimal und prüft die drei Datenqualitätsregeln mit gezielt beschädigten Mini-Fixtures. Das Storno wird an den historischen Salden geprüft.

@@ -3,6 +3,10 @@ select
     d.stichtag,
     f.akte_id,
     f.forderung_id,
+    f.inkassoverguetung_eur,
+    f.mahngebuehren_eur,
+    f.verzugszinsen_eur,
+    f.ursprungsbetrag_eur,
     case
         when f.forderungsstatus = 'storniert' then 0
         else f.ursprungsbetrag_eur + f.inkassoverguetung_eur + f.mahngebuehren_eur + f.verzugszinsen_eur
