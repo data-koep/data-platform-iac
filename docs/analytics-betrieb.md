@@ -35,3 +35,20 @@ for row in db.execute(\"SELECT stichtag, count(*), count(DISTINCT akte_id), sum(
 ```
 
 Die JSON-Zeile je Phase enthält Laufzeit, Peak-RSS, cgroup-Speicherspitze und den höchsten beobachteten Plattenverbrauch der DuckDB-Spilldateien. Ein positiver Spillwert und ein erfolgreiches dbt-Ergebnis belegen Out-of-Core-Verarbeitung. Bei einem Messwert von null ist der Nachweis offen. Die Anzahl beobachteter Abschlüsse, OLTP-Zeilen und Cent-Kontrollwerte stehen in den Tagesmanifesten unter `/srv/data/analytics/bronze`. Für Issue #5 den realen Datenumfang, alle drei Läufe, die dbt-Reconciliation und den Plattenverbrauch dokumentieren.
+
+## Live-Abnahme vom 11. Dezember 2026 auf VM 103
+
+Produktiver Stand `main@3acb965`, Snapshot `pre_deploy_20261210_233914_3acb965` (UTC). Das Playbook mit Tags `analytics,dagu` meldete `ok=52 changed=9 failed=0`. Proxmox meldete mehr als drei Deploy-Snapshots.
+
+Der erste beobachtete Abschluss ist der **6. Januar 2026**. PostgreSQL umfasste 4.474.083.007 Bytes. Das OLTP-Manifest enthält 1.184.297 Akten, 1.598.580 Forderungen und 8.777.446 Tilgungszuordnungen. Aus 697.789.729,82 € aktiver Gesamtforderung und 462.300.100,15 € Tilgung ergibt sich ein Rest von 235.489.629,67 €.
+
+| Lauf | Export / dbt (s) | cgroup-Spitze Export / dbt (Bytes) | Spill Export / dbt (Bytes) | Ergebnis |
+|---|---:|---:|---:|---|
+| Basis, 3 GB | 68,87 / 32,80 | 1.820.028.928 / 2.897.547.264 | 0 / 0 | 26/26 grün, Differenz 0,00 € |
+| Stress, 768 MB | 73,39 / 26,31 | 1.832.570.880 / 1.907.658.752 | 821.334.016 / 862.523.392 | Export erfolgreich, dbt Exit 2 |
+| Doppellauf A, 3 GB | 64,86 / 32,56 | 1.930.117.120 / 2.996.809.728 | 0 / 0 | 26/26 grün |
+| Doppellauf B, 3 GB | 76,38 / 32,56 | 1.935.978.496 / 2.929.496.064 | 0 / 0 | 26/26 grün |
+
+Beim separaten Doppellauf unter demselben Tick-Lock waren Zeilenzahl und Anzahl eindeutiger Akten jeweils 1.184.297. Die Restsumme betrug beide Male 235.489.629,67 €. Der Standvergleich endete mit Exit 0.
+
+**Offene Abnahme:** Beim Stresstest öffnete dbt nach dem ersten Spill einen weiteren Cursor. Das erneute Setzen von `temp_directory` scheiterte und dbt übersprang die Reconciliation. Für den Abschluss von Issue #5 muss der korrigierte Stand auf VM 103 den 768-MB-Lauf einschließlich Reconciliation und nachgewiesenem Spill bestehen.
