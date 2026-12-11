@@ -118,6 +118,8 @@ def load_local_review_evidence(
             f"(aktuell: `{current_sha[:8]}`) – nicht automatisch übernommen.",
         )
 
+    if data.get("excluded_files"):
+        return None, "Hinweis: Ergo-Teilreview ohne geänderte uv.lock wird ignoriert."
     if data.get("clean_tree") is not True:
         return (
             None,
@@ -403,6 +405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if note:
         sys.stderr.write(note + "\n")
+    if not args.verification.strip() and find_vm103_deploy_paths(changed):
+        parser.error("Bei Deploy-Pfaden ist --verification mit Pre-Merge-Nachweis erforderlich")
     if not args.verification.strip() and not gate_line:
         parser.error("--verification oder gültige Gate-Evidenz erforderlich")
     body = build_pr_body(

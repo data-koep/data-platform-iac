@@ -65,6 +65,11 @@ def main() -> int:
     run("pytest", *uv, "pytest", "-m", "not pg_integration")
     tools = Path(os.getenv("ANALYTICS_VENV", ".venv/analytics")).resolve() / "bin"
     if args.analytics:
+        if (
+            os.getenv("PG_TEST_DB") != "inkasso_test"
+            or os.getenv("PG_TEST_HOST", "127.0.0.1") != "127.0.0.1"
+        ):
+            parser.error("--analytics benötigt PG_TEST_DB=inkasso_test auf 127.0.0.1 (TRUNCATE)")
         port = int(os.getenv("PG_TEST_PORT", "5432"))
         with socket.socket() as sock:
             available = sock.connect_ex(("127.0.0.1", port)) == 0
@@ -73,7 +78,7 @@ def main() -> int:
                 "analytics",
                 "env",
                 "PG_TEST_HOST=127.0.0.1",
-                "PG_TEST_DB=inkasso",
+                "INKASSO_PG_DB=inkasso_test",
                 "PYTHONPATH=tests",
                 f"PATH={tools}:{os.environ['PATH']}",
                 str(tools / "python"),
@@ -90,9 +95,17 @@ def main() -> int:
         os.environ["ANSIBLE_CONFIG"] = str(Path.cwd() / "ansible/ansible.cfg")
         run("ansible-lint", *uv, "ansible-lint", "ansible/")
         if (tools / "sqlfluff").is_file():
-            run(
-                "sqlfluff", str(tools / "sqlfluff"), "lint", "dbt/models", "dbt/tests", "dbt/macros"
-            )
+            with tempfile.TemporaryDirectory() as root:
+                run(
+                    "sqlfluff",
+                    "env",
+                    f"INKASSO_ANALYTICS_ROOT={root}",
+                    str(tools / "sqlfluff"),
+                    "lint",
+                    "dbt/models",
+                    "dbt/tests",
+                    "dbt/macros",
+                )
     lines = sum(
         int(n)
         for row in git("diff", "--numstat", base, head).splitlines()

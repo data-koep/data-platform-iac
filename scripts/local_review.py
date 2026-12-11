@@ -486,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     actual_model: str | None
+    excluded_files: list[str] = []
     snapshot_target = resolved_commit or head_sha
     with tempfile.TemporaryDirectory(prefix="codex-review-snapshot-") as tmp_dir:
         snapshot_repo = prepare_clean_review_snapshot(
@@ -496,6 +497,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if resolved_codex_bin is None:
             try:
+                revision = "review-base...HEAD" if base_mode else "HEAD^..HEAD"
+                excluded_files = _git_stdout(
+                    ["diff", "--name-only", revision, "--", "uv.lock"], cwd=snapshot_repo
+                ).splitlines()
                 review_text, actual_model = run_ergo_review(
                     snapshot_repo, base_mode=base_mode, model=args.model
                 )
@@ -572,6 +577,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     scope = f"base:{base_ref}" if base_mode else f"commit:{(resolved_commit or head_sha)[:8]}"
     payload: dict[str, Any] = {
         "backend": args.backend,
+        "excluded_files": excluded_files,
         "tool": "codex-cli" if args.backend == "codex" else "ergo-api",
         "head_sha": head_sha,
         "merge_base_sha": merge_base_sha,

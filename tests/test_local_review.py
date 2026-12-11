@@ -457,6 +457,15 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
         state.parent, head_sha=data["head_sha"], base_branch="main"
     )
     assert line and "Ergo" in line
+    (feature_repo / "uv.lock").write_text("changed")
+    _git(feature_repo, "add", "uv.lock")
+    _git(feature_repo, "commit", "-qm", "lock")
+    opener.open.return_value = io.BytesIO(json.dumps(answer).encode())
+    assert lr.main(args) == 0
+    line, note = pl.load_local_review_evidence(
+        state.parent, head_sha=_git(feature_repo, "rev-parse", "HEAD"), base_branch="main"
+    )
+    assert not line and note and "uv.lock" in note
     monkeypatch.setattr(lr, "_git_stdout", lambda *a, **kw: "a" * 180001)
     with pytest.raises(ValueError, match="Diff"):
         lr.run_ergo_review(feature_repo, base_mode=True, model=None)

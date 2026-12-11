@@ -54,6 +54,10 @@ def test_gate(
     body = capsys.readouterr().out
     assert "Gate-Evidenz" in body and "score=0.9" in body and "Closes #11" not in body
     assert risk_gate.has_filled_evidence(body)
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_link, "git_changed_files", lambda *a: ["ansible/site.yml"])
+        with pytest.raises(SystemExit):
+            pr_link.main(args)
     for field in ("clean_tree", "passed", "head_sha", "merge_base_sha", "steps", "metrics"):
         state.write_text(json.dumps({**data, field: False}))
         with pytest.raises(SystemExit):
@@ -91,3 +95,28 @@ def test_fetch_issue(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
     assert "A\nB" in capsys.readouterr().out
     request.side_effect = OSError
     assert fetch_issue.main() == 1
+
+
+@pytest.mark.parametrize("flag", ["--analytics", "--full"])
+def test_optional_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    gate = Path("scripts/gate.sh").resolve()
+    monkeypatch.chdir(tmp_path)
+    for name in ("uv", "shellcheck", "git", "ansible-lint"):
+        script = tmp_path / name
+        script.write_text("#!/bin/sh\necho .\n")
+        script.chmod(0o700)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    lint = tools / "sqlfluff"
+    lint.write_text('#!/bin/sh\ntest -d "$INKASSO_ANALYTICS_ROOT"\n')
+    lint.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("ANALYTICS_VENV", str(tmp_path))
+    monkeypatch.delenv("INKASSO_ANALYTICS_ROOT", raising=False)
+    monkeypatch.setenv("PG_TEST_DB", "inkasso")
+    monkeypatch.setenv("PG_TEST_PORT", "0")
+    result = subprocess.run([str(gate), flag], capture_output=True, text=True)
+    if flag == "--analytics":
+        assert result.returncode and "inkasso_test" in result.stderr
+    else:
+        assert result.returncode == 0 and "sqlfluff" in result.stdout
