@@ -99,3 +99,29 @@ def test_routes(gold: Path) -> None:
     assert router.route("Why does pg_stat_activity show COMMIT?", gold, corpus)["route"] == "rag"
     for unknown in ("Wetterbericht?", "SELECT * FROM fct_zahlungen", "Saldo für Akte 123?"):
         assert router.route(unknown, gold, corpus) == {"route": "abstain"}
+
+
+def test_keyword_free_retrieval(gold: Path) -> None:
+    corpus = runner.ROOT.parent / "rag/fixtures/dba_pg_mini.parquet"
+    question = "Does CREATE INDEX CONCURRENTLY take longer while writers stay online?"
+    result = router.route(question, gold, corpus)
+    assert result["route"] == "rag"
+    assert isinstance(result["sources"], list) and result["sources"][0]["doc_id"] == "syn020"
+
+
+def test_analytics_runtime() -> None:
+    import ast
+
+    for module in (runner, router, gate):
+        assert module.__file__
+        ast.parse(Path(module.__file__).read_text(), feature_version=(3, 12))
+
+
+def test_bronze_view(gold: Path) -> None:
+    bronze = gold.parent / "bronze"
+    bronze.mkdir()
+    with duckdb.connect(str(gold)) as db:
+        db.table("fct_zahlungen").write_parquet(str(bronze / "zahlungen.parquet"))
+        db.execute("DROP TABLE fct_zahlungen")
+        db.read_parquet(str(bronze / "zahlungen.parquet")).create_view("fct_zahlungen")
+    assert runner.scalar(gold, "SELECT count(*) FROM fct_zahlungen") == 5

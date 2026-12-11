@@ -72,15 +72,7 @@ def route(
     sql = translate(question)
     if sql and db:
         return {"route": "sql", **execute_readonly_duckdb(db, sql)._asdict()}
-    if (
-        not sql
-        and corpus
-        and re.search(
-            r"\b(postgres(?:ql)?|pg_\w+|sql|wal|dbeaver|jsonb|vacuum|replication|search_path)\b",
-            question,
-            re.I,
-        )
-    ):
+    if not sql and corpus:
         with closing(HybridIndex(corpus, FastEmbedder() if fast else HashNGramEmbedder())) as index:
             result = index.search(question)
             if not result.abstain:

@@ -41,3 +41,28 @@ Die Ausgabe ist auf 100 Zeilen begrenzt. Das Limit begrenzt keine Rechenzeit.
 Die Datenbank öffnet schreibgeschützt. Für dbt-Views sind nur das benachbarte
 Verzeichnis `bronze/` und `erased.json` vom Dateizugriffsverbot ausgenommen.
 Dateifunktionen sind in der übergebenen Abfrage selbst gesperrt.
+
+## Stabiler Vergleich auf VM 103 nach Merge und Apply
+
+Die produktiven Views enthalten absolute Pfade unter `/data`. Ein Aufruf mit
+dem Host-Pfad `/srv/data/analytics/gold.duckdb` kann diese Views nicht auflösen.
+Wie bei der [Analytics-Abnahme](../../docs/analytics-betrieb.md) muss der
+Tick-Lock den gesamten Vergleich schützen. Außerhalb dieses Locks nur einen
+unveränderlichen Export am ursprünglichen dbt-Pfad verwenden.
+
+Vom sauberen synchronen main-Checkout mit `VM` als SSH-Ziel und passendem
+Betreiberzugriff ausführen. Die Pipeline überträgt die Eval-Dateien und das
+gepinnt installierte SQLGlot ausschließlich ins temporäre Container-Dateisystem.
+Dort ist Python 3.12 vorhanden. Der Daten-Mount bleibt schreibgeschützt.
+
+```bash
+set -eo pipefail
+pkg=$(uv run --locked python -c 'import pathlib,sqlglot; print(pathlib.Path(sqlglot.__file__).parents[1])')
+tar --exclude=__pycache__ -czf - evals/sql/{run_eval.py,blocked.txt,golden_sql.jsonl,mini.sql} \
+  stacks/rag/{embedder,hybrid_index,router,sql_gate}.py -C "$pkg" sqlglot |
+  ssh "$VM" 'sudo -n flock -n /var/lib/inkasso-locks/inkasso-run-tick.lock \
+    docker run --rm -i --network none --read-only --user 1000:1000 --cap-drop ALL \
+    --security-opt no-new-privileges:true --memory 5g --tmpfs /tmp:size=256m \
+    -v /srv/data/analytics:/data:ro homelab-inkasso-analytics:0.1.0 \
+    sh -ec "cd /tmp && tar -xzf - && python evals/sql/run_eval.py --db /data/gold.duckdb"'
+```

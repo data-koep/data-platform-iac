@@ -15,6 +15,7 @@ from stacks.rag.router import translate
 from stacks.rag.sql_gate import GOLD, execute_readonly_duckdb, validate_readonly_sql
 
 ROOT = Path(__file__).resolve().parent
+CANDIDATE_ERRORS = (ValueError, duckdb.Error)
 
 
 def build_mini(db: Path) -> None:
@@ -83,7 +84,7 @@ def evaluate(db: Path, *, mini: bool, model: str | None = None) -> dict[str, obj
         try:
             if not candidate or scalar(db, candidate) != reference:
                 failures.append(i)
-        except ValueError, duckdb.Error:
+        except CANDIDATE_ERRORS:
             failures.append(i)
     return dict(
         generator=model or "rules",
