@@ -51,4 +51,16 @@ Der erste beobachtete Abschluss ist der **6. Januar 2026**. PostgreSQL umfasste 
 
 Beim separaten Doppellauf unter demselben Tick-Lock waren Zeilenzahl und Anzahl eindeutiger Akten jeweils 1.184.297. Die Restsumme betrug beide Male 235.489.629,67 €. Der Standvergleich endete mit Exit 0.
 
-**Offene Abnahme:** Beim Stresstest öffnete dbt nach dem ersten Spill einen weiteren Cursor. Das erneute Setzen von `temp_directory` scheiterte und dbt übersprang die Reconciliation. Für den Abschluss von Issue #5 muss der korrigierte Stand auf VM 103 den 768-MB-Lauf einschließlich Reconciliation und nachgewiesenem Spill bestehen.
+**Befund vor PR #33:** Beim Stresstest öffnete dbt nach dem ersten Spill einen weiteren Cursor. Das erneute Setzen von `temp_directory` scheiterte und dbt übersprang die Reconciliation. Für den Abschluss von Issue #5 muss der korrigierte Stand auf VM 103 den 768-MB-Lauf einschließlich Reconciliation und nachgewiesenem Spill bestehen.
+
+### Erfolgreiche Wiederholung nach PR #33
+
+Am 11. Dezember 2026 wurde `main@736e0af` mit dem Tag `analytics` auf VM 103 ausgerollt. Pre-Deploy-Snapshot: `pre_deploy_20261210_235930_736e0af` (UTC). Apply: `ok=8 changed=2 unreachable=0 failed=0`. Die drei Läufe verwendeten unter durchgehendem Tick-Lock denselben Abschluss vom 6. Januar 2026 und denselben OLTP-Bestand von 4.474.083.007 Bytes.
+
+| Lauf | Export / dbt (s) | cgroup-Spitze Export / dbt (Bytes) | Beobachteter Spill Export / dbt (Bytes) | OLTP ↔ Bronze ↔ Gold |
+|---|---:|---:|---:|---:|
+| Normal, 3 GB | 66,36 / 33,32 | 1.920.577.536 / 2.899.136.512 | 0 / 0 | 0,00 € |
+| Stress, 768 MB | 72,39 / 50,87 | 1.850.773.504 / 2.257.203.200 | 837.353.472 / 1.219.923.968 | 0,00 € |
+| Wiederholung, 3 GB | 65,11 / 34,31 | 1.907.957.760 / 2.802.814.976 | 0 / 0 | 0,00 € |
+
+Jeder dbt-Build bestand alle 26 Schritte einschließlich des singulären Reconciliation-Tests. Der erste und letzte Lauf lieferten jeweils 1.184.297 Zeilen, 1.184.297 eindeutige Akten und 235.489.629,67 € Restsaldo. Der Vergleich endete mit Exit 0. Der Analytics-Bestand belegte laut `du -sb` vor der Reihe 182.473.267 und danach 182.735.411 Bytes.

@@ -58,3 +58,9 @@ Kurze Meilenstein-Reflexionen (5–8 Zeilen pro abgeschlossenem Issue oder gezie
 ## 2026-12-08 – Review PR #31
 
 Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut dieselben Tagesstände zweimal und prüft die drei Datenqualitätsregeln mit gezielt beschädigten Mini-Fixtures. Das Storno wird an den historischen Salden geprüft.
+
+## 2026-12-11 – Issue #5, Live-Abnahme auf VM 103
+
+- **Risikoklasse:** HIGH für den dbt-Profilfix in PR #33.
+- **KI-Harness-Beobachtung:** Erst der 768-MB-Lauf am GB-Bestand zeigte den Cursorfehler nach realem Spill. Eine lokale 8-MB-Regression reproduzierte ihn. Nach dem Fix lief derselbe VM-Test mit 0,00 € Differenz und 1.219.923.968 Bytes beobachtetem dbt-Spill durch.
+- **Nächste Hypothese:** Die kleine Cursor-Regression erkennt eine erneute Fehlkonfiguration des Spill-Verzeichnisses bereits in CI.
