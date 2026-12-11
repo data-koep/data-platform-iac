@@ -118,5 +118,21 @@ def test_optional_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: st
     result = subprocess.run([str(gate), flag], capture_output=True, text=True)
     if flag == "--analytics":
         assert result.returncode and "inkasso_test" in result.stderr
+        monkeypatch.setenv("PG_TEST_DB", "inkasso_test")
+        assert subprocess.run([str(gate), flag], capture_output=True).returncode
+        assert not Path("gate-evidence.json").exists()
     else:
         assert result.returncode == 0 and "sqlfluff" in result.stdout
+
+
+def test_shared_pg(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    import gate
+    import test_inkasso_pg_integration as pg
+
+    connection = MagicMock()
+    monkeypatch.setattr(pg, "_connect", lambda *a: connection)
+    connection.__enter__.return_value.execute.return_value.fetchall.return_value = [("inkasso",)]
+    with pytest.raises(SystemExit, match="isoliert"):
+        gate.check_instance()

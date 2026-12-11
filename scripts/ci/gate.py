@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,19 @@ from pathlib import Path
 
 def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+def check_instance() -> None:
+    # Die Fixture ändert auch clusterweite Rollen. Gleicher Login wie im Bronze-Test.
+    from test_inkasso_pg_integration import _connect
+
+    with _connect("inkasso_admin", "test_password_admin_ci_only") as connection:
+        others = connection.execute(
+            "SELECT datname FROM pg_database WHERE NOT datistemplate "
+            "AND datname NOT IN ('postgres','inkasso_test')"
+        ).fetchall()
+        if others:
+            sys.exit("Analytics benötigt eine isolierte Testinstanz")
 
 
 def main() -> int:
@@ -70,24 +82,17 @@ def main() -> int:
             or os.getenv("PG_TEST_HOST", "127.0.0.1") != "127.0.0.1"
         ):
             parser.error("--analytics benötigt PG_TEST_DB=inkasso_test auf 127.0.0.1 (TRUNCATE)")
-        port = int(os.getenv("PG_TEST_PORT", "5432"))
-        with socket.socket() as sock:
-            available = sock.connect_ex(("127.0.0.1", port)) == 0
-        if available:
-            run(
-                "analytics",
-                "env",
-                "PG_TEST_HOST=127.0.0.1",
-                "INKASSO_PG_DB=inkasso_test",
-                "PYTHONPATH=tests",
-                f"PATH={tools}:{os.environ['PATH']}",
-                str(tools / "python"),
-                "-m",
-                "pytest",
-                "stacks/analytics",
-            )
-        else:
-            steps.append("analytics (PG offline, übersprungen)")
+        analytics = (
+            "env",
+            "PGHOSTADDR=127.0.0.1",
+            "PG_TEST_HOST=127.0.0.1",
+            "INKASSO_PG_DB=inkasso_test",
+            "PYTHONPATH=tests:scripts/ci",
+            f"PATH={tools}:{os.environ['PATH']}",
+            str(tools / "python"),
+        )
+        run("analytics-pg", *analytics, "-c", "from gate import check_instance; check_instance()")
+        run("analytics", *analytics, "-m", "pytest", "stacks/analytics")
     if args.full:
         run("yamllint", *uv, "yamllint", "-c", ".yamllint.yml", ".")
         if shutil.which("shellcheck"):
