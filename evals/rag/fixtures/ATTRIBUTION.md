@@ -29,8 +29,9 @@ uv pip install --python .scratch/rag-env/bin/python -r stacks/rag/requirements.l
 
 Der Hash-Embedder prüft den Ablauf offline. FastEmbed lädt beim ersten Mal
 BAAI/bge-small-en-v1.5 als quantisiertes ONNX-Modell. Danach ist ein Lauf mit
-`HF_HUB_OFFLINE=1` möglich. Das Modell verarbeitet maximal 512 Tokens pro Chunk.
-Bei langen Codebeispielen kann es den Schluss abschneiden.
+`HF_HUB_OFFLINE=1` möglich. Der CLI-Import begrenzt jeden Chunk mit dem BGE-Tokenizer auf 510 Tokens
+und reserviert zwei weitere für das Modell. Die Wortfenster umfassen höchstens
+500 Wörter und überlappen sich um bis zu 50 Wörter.
 
 ## Externer Lauf auf VM 103 nach Merge
 
@@ -52,4 +53,6 @@ Recall@5, MRR@5 und Hit@1 bewerten die Dokumentränge vor der Antwortentscheidun
 Abstain misst den Anteil der fünf Negativfragen, die zurückgewiesen wurden.
 Coverage misst den Anteil der 25 positiven Fragen, bei denen eine Antwort
 zugelassen wurde. Die Schwellen sind experimentell. Der Vergleich prüft
-die RRF-Hypothese ohne einen Hybrid-Sieg vorauszusetzen.
+die RRF-Hypothese ohne einen Hybrid-Sieg vorauszusetzen. Bei der hybriden
+Suche genügt standardmäßig ein RRF-Wert ab 0,03 oder eine Kosinusähnlichkeit
+des Erstplatzierten ab 0,55. Ein explizites `min_score` prüft nur den Rangwert.

@@ -32,5 +32,9 @@ class FastEmbedder:
             model_name="BAAI/bge-small-en-v1.5", threads=2
         )
 
+    def token_count(self, text: str) -> int:
+        encoded = self.model.model.tokenizer.encode(text, add_special_tokens=False)
+        return len(encoded.ids) + sum(len(chunk.ids) for chunk in encoded.overflowing)
+
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [v.tolist() for v in self.model.embed(texts, batch_size=8)]

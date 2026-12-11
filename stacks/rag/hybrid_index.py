@@ -119,4 +119,10 @@ class HybridIndex:
             if min_score is not None
             else {"bm25": 2.5, "dense": 0.55, "hybrid": 0.03}[mode]
         )
-        return Result(list(scores)[:top_k], not scores or next(iter(scores.values())) < threshold)
+        if not scores:
+            return Result([], True)
+        best = next(iter(scores))
+        abstain = scores[best] < threshold
+        if mode == "hybrid" and min_score is None and dense.get(best, 0) >= 0.55:
+            abstain = False
+        return Result(list(scores)[:top_k], abstain)

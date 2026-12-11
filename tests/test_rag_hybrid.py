@@ -73,3 +73,27 @@ def test_pipeline(tmp_path: Path) -> None:
         index.save(path)
     with closing(HybridIndex(path, HashNGramEmbedder())) as restored:
         assert scores == evaluate(restored)
+
+
+def test_sql_token_budget() -> None:
+    sql = "SELECT id::text,lower(col) FROM data; " * 80 + "ANSWER"
+    parts = list(chunks(sql, token_count=len))
+    assert all(len(p) <= 510 for p in parts)
+    assert parts[-1].endswith("ANSWER")
+
+
+def test_semantic_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    with closing(HybridIndex(MINI, HashNGramEmbedder())) as index:
+        row = index.db.execute("SELECT embedding FROM vectors WHERE doc_id='syn015'").fetchone()
+        assert row
+        monkeypatch.setattr(index.model, "embed_texts", lambda texts: [row[0]])
+        result = index.search("unseenword")
+        assert result.ids[0] == "syn015" and not result.abstain
+
+
+def test_reference_alignment() -> None:
+    with duckdb.connect() as db:
+        texts = dict(db.execute("SELECT doc_id,body FROM read_parquet(?)", [str(MINI)]).fetchall())
+    assert "huge pages" in texts["syn002"].lower()
+    assert "rename" in texts["syn013"].lower()
+    assert "default" in texts["syn021"].lower() and "bug" in texts["syn021"].lower()

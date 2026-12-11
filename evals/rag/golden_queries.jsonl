@@ -1,6 +1,6 @@
 {"kind": "lexical", "query": "Where can I see RAISE NOTICE in DBeaver?", "expected_doc_ids": ["syn000"], "external_id": "218175"}
 {"kind": "lexical", "query": "What happens when extra_float_digits is set to 3?", "expected_doc_ids": ["syn001"], "external_id": "31108"}
-{"kind": "lexical", "query": "Why is COMMIT displayed in pg_stat_activity?", "expected_doc_ids": ["syn002"], "external_id": "32890"}
+{"kind": "lexical", "query": "Why might sessions stall on COMMIT in pg_stat_activity under load?", "expected_doc_ids": ["syn002"], "external_id": "32890"}
 {"kind": "lexical", "query": "How can I extend search_path without losing entries?", "expected_doc_ids": ["syn003"], "external_id": "81406"}
 {"kind": "lexical", "query": "Can I set application_name on a connection?", "expected_doc_ids": ["syn004"], "external_id": "184758"}
 {"kind": "lexical", "query": "Which privileges allow pg_tablespace_size?", "expected_doc_ids": ["syn005"], "external_id": "325193"}
@@ -11,15 +11,15 @@
 {"kind": "semantic", "query": "How can I tell if two copies contain exactly the same data?", "expected_doc_ids": ["syn010"], "external_id": "72641"}
 {"kind": "semantic", "query": "Can a spare server wait before replaying changes so I can undo mistakes?", "expected_doc_ids": ["syn011"], "external_id": "183"}
 {"kind": "semantic", "query": "Will I lose recent writes if the leader dies before its follower catches up?", "expected_doc_ids": ["syn012"], "external_id": "27734"}
-{"kind": "semantic", "query": "How do I turn different categories in rows into separate columns?", "expected_doc_ids": ["syn013"], "external_id": "16909"}
+{"kind": "semantic", "query": "How can I swap a busy relation without readers seeing a gap between dropping and recreating it?", "expected_doc_ids": ["syn013"], "external_id": "16909"}
 {"kind": "semantic", "query": "Where do I find every field name for one relation?", "expected_doc_ids": ["syn014"], "external_id": "22362"}
-{"kind": "semantic", "query": "Why does signing in fail only with the newer internet address format?", "expected_doc_ids": ["syn015"], "external_id": "43608"}
-{"kind": "semantic", "query": "The old machine is gone but I kept the files. How do I get my records back?", "expected_doc_ids": ["syn016"], "external_id": "96567"}
-{"kind": "semantic", "query": "Can a cached query plan survive disconnecting and logging in again?", "expected_doc_ids": ["syn017"], "external_id": "143727"}
+{"kind": "semantic", "query": "Why is the server seeing a local network address starting with fe80 instead of my usual one?", "expected_doc_ids": ["syn015"], "external_id": "43608"}
+{"kind": "semantic", "query": "I removed the database software but still have its files. Can I recover the records?", "expected_doc_ids": ["syn016"], "external_id": "96567"}
+{"kind": "semantic", "query": "How can I reuse saved database commands after disconnecting and logging in again?", "expected_doc_ids": ["syn017"], "external_id": "143727"}
 {"kind": "semantic", "query": "Which stored strings match the beginning of a longer input?", "expected_doc_ids": ["syn018"], "external_id": "149630"}
 {"kind": "semantic", "query": "How can the replica take over while the original becomes the secondary?", "expected_doc_ids": ["syn019"], "external_id": "29488"}
 {"kind": "hybrid", "query": "Does CREATE INDEX CONCURRENTLY take longer while writers stay online?", "expected_doc_ids": ["syn020"], "external_id": "139504"}
-{"kind": "hybrid", "query": "Why does sending NULL fail to generate an identity column value?", "expected_doc_ids": ["syn021"], "external_id": "194222"}
+{"kind": "hybrid", "query": "Why did DEFAULT cause a NULL identity column error in a PostgreSQL 10 multi-row insert?", "expected_doc_ids": ["syn021"], "external_id": "194222"}
 {"kind": "hybrid", "query": "Can a foreign table use a local alias for a remote column with postgres_fdw?", "expected_doc_ids": ["syn022"], "external_id": "166307"}
 {"kind": "hybrid", "query": "How do I add a foreign key when introducing a new column?", "expected_doc_ids": ["syn023"], "external_id": "132029"}
 {"kind": "hybrid", "query": "Will a nested function see my temporary table?", "expected_doc_ids": ["syn024"], "external_id": "183769"}
