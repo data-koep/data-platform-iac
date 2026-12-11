@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -95,7 +96,7 @@ def load_local_review_evidence(
     base_branch: str,
     expected_merge_base: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Lädt ein aktuelles, sauberes lokales Codex-Review aus `.git/local-review.json`."""
+    """Lädt ein aktuelles, sauberes lokales Review aus `.git/local-review.json`."""
     state_path = git_dir / _LOCAL_REVIEW_STATE_FILE
     if not state_path.is_file():
         return None, None
@@ -150,7 +151,49 @@ def load_local_review_evidence(
 
     model = neutralize_issue_closing_keywords(str(data.get("model") or "").strip())
     model_part = f", `{model}`" if model else ""
-    return f"Codex CLI lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
+    label = (
+        "Ergo-1.0"
+        if data.get("backend") == "ergo" or data.get("tool") == "ergo-api"
+        else "Codex CLI"
+    )
+    return f"{label} lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
+
+
+def load_gate_evidence(
+    git_dir: Path, *, head_sha: str, base_branch: str, expected_merge_base: str
+) -> tuple[str | None, str | None]:
+    try:
+        data = json.loads((git_dir / "gate-evidence.json").read_text())
+        if (
+            not isinstance(data, dict)
+            or data["passed"] is not True
+            or data["clean_tree"] is not True
+            or data["head_sha"] != head_sha
+            or not expected_merge_base
+            or data["merge_base_sha"] != expected_merge_base
+            or not isinstance(data["steps"], list)
+            or data["steps"][:3] != ["ruff", "mypy", "pytest"]
+            or not isinstance(data["metrics"], dict)
+            or type(data["diff_lines"]) is not int
+            or data["diff_lines"] < 0
+            or type(data["duration_s"]) not in (int, float)
+            or not math.isfinite(data["duration_s"])
+            or data["duration_s"] < 0
+        ):
+            raise ValueError
+        steps = " | ".join(data["steps"])
+        metrics = ", ".join(f"{k}={v}" for k, v in data["metrics"].items())
+        line = (
+            f"Gate lokal (`{head_sha[:8]}`, {data['duration_s']:.1f}s, "
+            f"{data['diff_lines']} LOC): {steps}"
+        )
+        if metrics:
+            line += f" | metrics: {metrics}"
+        return neutralize_issue_closing_keywords(" ".join(line.splitlines())), None
+    except FileNotFoundError:
+        return None, None
+    except OSError, ValueError, TypeError, KeyError, OverflowError:
+        return None, f"Hinweis: Ungültige oder veraltete Gate-Evidenz für {base_branch}."
 
 
 def _try_load_repo_local_review(
@@ -158,6 +201,7 @@ def _try_load_repo_local_review(
     *,
     head_branch: str | None = None,
     require_remote_head_sync: bool = False,
+    gate: bool = False,
     cwd: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Liest `.git/local-review.json` des aktuellen Repos ohne bestehende Git-Mocks zu brechen."""
@@ -198,7 +242,7 @@ def _try_load_repo_local_review(
     if not git_dir.is_absolute():
         git_dir = (base_dir / git_dir).resolve()
 
-    if not (git_dir / _LOCAL_REVIEW_STATE_FILE).is_file():
+    if not (git_dir / ("gate-evidence.json" if gate else _LOCAL_REVIEW_STATE_FILE)).is_file():
         return None, None
 
     if require_remote_head_sync and head_branch:
@@ -219,7 +263,8 @@ def _try_load_repo_local_review(
                 "ausführen und Review gegen aktuellen Basis-Stand prüfen.",
             )
 
-    return load_local_review_evidence(
+    loader = load_gate_evidence if gate else load_local_review_evidence
+    return loader(
         git_dir,
         head_sha=head_sha,
         base_branch=base_branch,
@@ -234,6 +279,7 @@ def build_pr_body(
     summary: str,
     risk_level: rg.RiskLevel,
     verification: str,
+    gate_evidence: str | None = None,
     learning_logged: bool = False,
     closes: bool = False,
     cross_model_review: str | None = None,
@@ -256,6 +302,13 @@ def build_pr_body(
         else "Wird bei `HIGH`/`CRITICAL` automatisch als PR-Kommentar "
         "erstellt (oder per lokalem `scripts/local_review.py` / frischem Chat ergänzt)."
     )
+    evidence = (
+        f"- **Real-Scope-Verification (`red`-to-`green`):** {verification}\n"
+        if verification
+        else ""
+    )
+    if gate_evidence:
+        evidence += f"- **Gate-Evidenz (maschinell):** {gate_evidence}\n"
     return (
         "## Zusammenfassung & Issue\n\n"
         f"- **Issue:** {issue_line}\n"
@@ -263,7 +316,7 @@ def build_pr_body(
         f"- **Erwartete Risikoklasse:** `{risk_level}`\n"
         f"- **Kurzbeschreibung:** {summary}\n\n"
         "## Verification & Review Evidence\n\n"
-        f"- **Real-Scope-Verification (`red`-to-`green`):** {verification}\n"
+        f"{evidence}"
         f"- **Cross-Model-Review:** {review_line}\n\n"
         "## Checkliste\n\n"
         "- [x] PR bleibt kompakt und entspricht den Non-Goals des Issues\n"
@@ -298,7 +351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Erzeugt vorbefüllten 1-Klick-GitHub-PR-Link")
     parser.add_argument("--title", required=True, help="PR-Titel")
     parser.add_argument("--summary", required=True, help="Kurze 1-Satz-Beschreibung")
-    parser.add_argument("--verification", required=True, help="Lokaler red-to-green Nachweis")
+    parser.add_argument("--verification", default="", help="Lokaler red-to-green Nachweis")
     parser.add_argument("--issue", default=None, help="Issue-Nummer (ohne #)")
     parser.add_argument(
         "--closes",
@@ -345,7 +398,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if stale_note:
             sys.stderr.write(stale_note + "\n")
+    gate_line, note = _try_load_repo_local_review(
+        args.base, head_branch=branch, require_remote_head_sync=not args.print_body, gate=True
+    )
+    if note:
+        sys.stderr.write(note + "\n")
+    if not args.verification.strip() and not gate_line:
+        parser.error("--verification oder gültige Gate-Evidenz erforderlich")
     body = build_pr_body(
+        gate_evidence=gate_line,
         issue=args.issue,
         mode=args.mode,
         summary=args.summary,

@@ -1,64 +1,12 @@
-name: Aufgabe (Execution-Ready)
-description: Klar geschnittenes Ziel-Issue für einen kleinen PR (WIP = 1, red-to-green).
-title: ""
+name: Aufgabe
+description: Ein prüfbares Ziel pro PR (WIP = 1).
 labels: ["ready"]
 body:
-  - type: textarea
-    id: problem
-    attributes:
-      label: 1. Fachliches / Architektonisches Ziel
-      description: Ziel-Issue statt Lauf-Protokoll – welches Problem wird gelöst und warum?
-      placeholder: Welches konkrete Ziel wird erreicht?
-    validations:
-      required: true
-  - type: dropdown
-    id: mode
-    attributes:
-      label: 2. Zusammenarbeits-Modus (Selbst bauen vs. KI)
-      options:
-        - DE-Kern selbst bauen (KI nur Sparring & Review)
-        - DE-Kern Abkürzung (zuerst ausführliche Entscheidungsvorlage vor Code!)
-        - Pair-Programming (kleine Schritte gemeinsam)
-        - KI-Entwurf nach Spec (IaC / CI / Boilerplate / Test-Gerüste)
-    validations:
-      required: true
-  - type: dropdown
-    id: risk
-    attributes:
-      label: 3. Erwartete Risikoklasse (wird durch CI risk-gate objektiv geprüft)
-      options:
-        - LOW (reine Doku)
-        - STANDARD (regulärer Code / Tests)
-        - HIGH (dbt / SQL / Compose / Ansible-Rollen / Dependencies -> Cross-Model-Review + verified:high)
-        - CRITICAL (CI / Hooks / AGENTS.md / Proxmox Day-0 / Policy-Tests -> Negativtest + verified:critical)
-    validations:
-      required: true
-  - type: textarea
-    id: criteria
-    attributes:
-      label: 4. Deterministische Akzeptanzkriterien (red-to-green am Zielumfang)
-      description: Messbar in SQL, Python, pytest, dbt test oder ansible --check (changed=0) – reine Spielzeugdaten reichen nicht.
-      placeholder: |
-        - [ ] Vorher rot (red): konkreter fehlender Check / Fehlerfall benannt
-        - [ ] Nachher grün (green): z. B. 0,00 € OLTP↔Gold-Differenz am GB-Lauf oder ansible --check changed=0
-        - [ ] GitHub Actions Quality Gate + Risk Gate grün
-    validations:
-      required: true
-  - type: textarea
-    id: non_goals
-    attributes:
-      label: 5. Non-Goals (Pflicht gegen Scope-Creep)
-      description: Was wird bewusst NICHT angefasst?
-      placeholder: |
-        - Keine neuen Plattform-Bausteine / UIs
-        - Kein Umbau an unbeteiligten Rollen
-    validations:
-      required: true
-  - type: checkboxes
-    id: checks
-    attributes:
-      label: 6. Anti-Vibe-Coding-Check
-      options:
-        - label: Kein anderes Issue steht aktuell auf „In Progress“ (WIP = 1)
-        - label: Änderung passt in einen lesbaren PR (~300–500 Zeilen Fachcode)
-        - label: Bei Fachlogik (SQL/dbt/DQ) werden Invariante & Entscheidungsvorlage vor der Implementierung geprüft
+  - {type: textarea, id: goal, attributes: {label: Ziel & Daten-Invariante, description: "2–3 Sätze mit Grain und harter Bedingung"},
+     validations: {required: true}}
+  - {type: textarea, id: scope, attributes: {label: "Out of Scope & Diff-Deckel (300–400 LOC, keine neuen Container/UIs, gesperrte Pfade)"},
+     validations: {required: true}}
+  - {type: input, id: acceptance, attributes: {label: "Akzeptanz-Kommando (1 Befehl, lokal Exit 0)"}, validations: {required: true}}
+  - {type: input, id: evidence, attributes: {label: "Pflicht-Evidenz im PR (2–3 harte Zahlen)"}, validations: {required: true}}
+  - {type: dropdown, id: risk, attributes: {label: Risiko, options: [LOW, STANDARD, HIGH, CRITICAL]}, validations: {required: true}}
+  - {type: dropdown, id: mode, attributes: {label: Modus, options: [Selbst, Vorlage, Pair, KI-Entwurf]}, validations: {required: true}}

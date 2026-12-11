@@ -64,3 +64,7 @@ Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut
 - **Risikoklasse:** HIGH für den dbt-Profilfix in PR #33.
 - **KI-Harness-Beobachtung:** Erst der 768-MB-Lauf am GB-Bestand zeigte den Cursorfehler nach realem Spill. Eine lokale 8-MB-Regression reproduzierte ihn. Nach dem Fix lief derselbe VM-Test mit 0,00 € Differenz und 1.219.923.968 Bytes beobachtetem dbt-Spill durch.
 - **Nächste Hypothese:** Die kleine Cursor-Regression erkennt eine erneute Fehlkonfiguration des Spill-Verzeichnisses bereits in CI.
+
+## 2026-12-11 – Lokale Workflow-Prüfungen
+
+Das Gate bindet die Evidenz an HEAD, Merge-Base und einen sauberen Arbeitsbaum. Ein roter Lauf entfernt den alten Nachweis. Ergo wurde mit simulierten API-Antworten geprüft. Der Live-Vergleich mit Codex steht aus.

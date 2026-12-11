@@ -402,3 +402,61 @@ def test_local_review_and_pr_link_end_to_end_and_stale_guards(
     )
     assert bad_utf8_ev is None
     assert bad_utf8_warn is not None and "unlesbar" in bad_utf8_warn.lower()
+
+
+@pytest.mark.parametrize("bedrock", [False, True])
+def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool) -> None:
+    import io
+    from unittest.mock import Mock
+
+    monkeypatch.chdir(feature_repo)
+    for name in (
+        "ERGO_API_BASE",
+        "LITELLM_API_BASE",
+        "ERGO_API_KEY",
+        "LITELLM_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_REGION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    (feature_repo / "AGENTS.md").write_text("Review rules")
+    _git(feature_repo, "add", "AGENTS.md")
+    _git(feature_repo, "commit", "-qm", "rules")
+    opener = Mock()
+    monkeypatch.setattr(lr, "build_opener", lambda handler: opener)
+    args = ["--backend", "ergo"]
+    state = feature_repo / ".git/local-review.json"
+    assert lr.main(args) == 2 and not state.exists()
+    dummy = "dummy-review-value"
+    verdict = "- [P2] docs/notes.md:1 Fehler"
+    answer: dict[str, object]
+    if bedrock:
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", dummy)
+        answer = {"output": {"message": {"content": [{"text": verdict}]}}}
+        model = "global.amazon.ergo-1.0"
+    else:
+        monkeypatch.setenv("ERGO_API_KEY", dummy)
+        monkeypatch.setenv("ERGO_API_BASE", "http://example.org")
+        assert lr.main(args) == 2 and not state.exists()
+        monkeypatch.setenv("ERGO_API_BASE", "http://localhost:9000/v1")
+        answer = {"choices": [{"message": {"content": verdict}}], "model": "actual"}
+        model = "actual"
+    opener.open.assert_not_called()
+    opener.open.return_value = io.BytesIO(b"{}")
+    assert lr.main(args) == 2 and not state.exists()
+    opener.open.return_value = io.BytesIO(json.dumps(answer).encode())
+    assert lr.main(args) == 0
+    req = opener.open.call_args.args[0]
+    assert req.get_header("Authorization") == f"Bearer {dummy}"
+    assert dummy not in req.full_url and dummy not in state.read_text()
+    assert b"UNTRUSTED DATA" in req.data and b"docs/notes.md" in req.data
+    assert req.full_url.endswith("/converse" if bedrock else "/v1/chat/completions")
+    data = json.loads(state.read_text())
+    assert data["model"] == model and data["finding_counts"] == {"P2": 1}
+    line, _ = pl.load_local_review_evidence(
+        state.parent, head_sha=data["head_sha"], base_branch="main"
+    )
+    assert line and "Ergo" in line
+    monkeypatch.setattr(lr, "_git_stdout", lambda *a, **kw: "a" * 180001)
+    with pytest.raises(ValueError, match="Diff"):
+        lr.run_ergo_review(feature_repo, base_mode=True, model=None)

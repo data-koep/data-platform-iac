@@ -72,7 +72,7 @@ jobs:
         run: uv run ruff format --check
 
       - name: Mypy Strict Type Check
-        run: uv run mypy scripts tests
+        run: uv run mypy scripts tests stacks
 
       - name: YAML Lint
         run: uv run yamllint -c .yamllint.yml .
