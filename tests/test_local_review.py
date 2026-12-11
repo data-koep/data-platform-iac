@@ -441,6 +441,7 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
         monkeypatch.setenv("ERGO_API_BASE", "http://localhost:9000/v1")
         answer = {"choices": [{"message": {"content": verdict}}], "model": "actual"}
         model = "actual"
+    monkeypatch.setenv("GIT_DIR", str(feature_repo / ".git"))
     opener.open.assert_not_called()
     opener.open.return_value = io.BytesIO(b"{}")
     assert lr.main(args) == 2 and not state.exists()
@@ -466,6 +467,9 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
         state.parent, head_sha=_git(feature_repo, "rev-parse", "HEAD"), base_branch="main"
     )
     assert not line and note and "uv.lock" in note
+    opener.open.return_value = io.BytesIO(json.dumps(answer).encode())
+    assert lr.main([*args, "--commit", "HEAD^"]) == 0
+    assert b"diff --git a/AGENTS.md" in opener.open.call_args.args[0].data
     monkeypatch.setattr(lr, "_git_stdout", lambda *a, **kw: "a" * 180001)
     with pytest.raises(ValueError, match="Diff"):
         lr.run_ergo_review(feature_repo, base_mode=True, model=None)

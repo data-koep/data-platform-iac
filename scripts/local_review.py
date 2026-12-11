@@ -66,10 +66,11 @@ _NOISE_PREFIXES = (
 )
 
 
-def _git_stdout(args: Sequence[str], *, cwd: Path | None = None) -> str:
+def _git_stdout(args: Sequence[str], *, cwd: Path | None = None, snapshot: bool = False) -> str:
     proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
+        env=_snapshot_git_env() if snapshot else None,
         capture_output=True,
         text=True,
         check=True,
@@ -335,7 +336,9 @@ def write_review_state(git_dir: Path, payload: dict[str, Any]) -> Path:
 def run_ergo_review(repo: Path, *, base_mode: bool, model: str | None) -> tuple[str, str]:
     revision = "review-base...HEAD" if base_mode else "HEAD^..HEAD"
     diff = _git_stdout(
-        ["diff", "--no-relative", "--unified=3", revision, "--", ".", ":(exclude)uv.lock"], cwd=repo
+        ["diff", "--no-relative", "--unified=3", revision, "--", ".", ":(exclude)uv.lock"],
+        cwd=repo,
+        snapshot=True,
     )
     if not diff or len(diff) > 180_000:
         raise ValueError("Diff leer oder zu groß")
@@ -499,7 +502,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 revision = "review-base...HEAD" if base_mode else "HEAD^..HEAD"
                 excluded_files = _git_stdout(
-                    ["diff", "--name-only", revision, "--", "uv.lock"], cwd=snapshot_repo
+                    ["diff", "--name-only", revision, "--", "uv.lock"],
+                    cwd=snapshot_repo,
+                    snapshot=True,
                 ).splitlines()
                 review_text, actual_model = run_ergo_review(
                     snapshot_repo, base_mode=base_mode, model=args.model
