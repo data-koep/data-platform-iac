@@ -1,0 +1,29 @@
+SELECT * FROM fct_zahlungen; DELETE FROM fct_zahlungen
+INSERT INTO fct_zahlungen VALUES (1)
+UPDATE fct_zahlungen SET betrag_eur=0
+DELETE FROM fct_zahlungen
+DROP TABLE fct_zahlungen
+COPY fct_zahlungen TO 'export.csv'
+ATTACH 'other.duckdb' AS other
+PRAGMA database_list
+SET enable_external_access=true
+SELECT * FROM read_parquet('data.parquet')
+SELECT * FROM read_csv('data.csv')
+SELECT * FROM 'data.parquet'
+SELECT * FROM glob('*')
+SELECT * FROM duckdb_tables()
+SELECT * FROM sqlite_scan('data.db','fct_zahlungen')
+SELECT * FROM query_table('geloeschte_schuldner')
+SELECT getenv('HOME') FROM fct_zahlungen
+SELECT read_text('erased.json') FROM fct_zahlungen
+SELECT * FROM geloeschte_schuldner
+SELECT * FROM other.main.fct_zahlungen
+SELECT * FROM fct_zahlungen WHERE EXISTS (SELECT 1 FROM geloeschte_schuldner)
+SELECT * FROM fct_zahlungen UNION ALL SELECT * FROM stg_zahlungen
+WITH x AS (SELECT * FROM stg_zahlungen) SELECT * FROM x
+WITH fct_zahlungen AS (SELECT * FROM fct_akten_stichtag) SELECT * FROM fct_zahlungen
+WITH RECURSIVE x AS (SELECT * FROM fct_zahlungen) SELECT * FROM x
+SELECT * FROM fct_zahlungen LIMIT 10 PERCENT
+SELECT * FROM fct_zahlungen LIMIT -1
+SELECT * FROM fct_zahlungen LIMIT 1+1
+SELECT * FROM fct_zahlungen LIMIT ALL
