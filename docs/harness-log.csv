@@ -11,3 +11,4 @@ date,issue,pr,risk_level,category,mode,model,harness_sha,gate_catches,human_inte
 2026-12-07,n/a,pending,CRITICAL,harness,ai-draft,Gemini+Codex,pending,"codex-review:2",0,ready-for-pr,"Added 3-round cross-model review cap with severity funnel, pre-review hygiene (full issue body or PR-body scope + binary smoke test), and Homelab-scale anti-over-hardening rule in AGENTS.md based on Issue #4 learnings"
 2026-12-08,#5,#31,CRITICAL,ci,ai-draft,Codex,23af59d,review,1,in-review,"Moved Gold gate into model PR and added negative checks for balances, intervals and predecessor chain"
 2026-12-11,#5,#33,HIGH,data,ai-draft,Codex,736e0af,"live-spill:1,regression:1",1,live-verified,"PG 4474083007 bytes; 3 builds passed; zero-cent difference; 1184297 unique cases; dbt spill 1219923968 bytes at 768MB"
+2026-12-11,,,CRITICAL,ci,ai-draft,Codex,9f8128f,"review:7,regression:9",0,in-review,"Local gate and PR evidence; issue fetch; Ergo endpoints mocked"
