@@ -1,5 +1,6 @@
 """Enger SQL-Dialekt für die sieben vertrauenswürdigen Gold-Modelle."""
 
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -95,7 +96,9 @@ def execute_readonly_duckdb(db_path: Path, sql: str) -> QueryResult:
                 "threads": 2,
                 "memory_limit": "3GB",
                 "temp_directory": spill,
-                "max_temp_directory_size": "4GB",
+                "max_temp_directory_size": "20GB"
+                if os.getenv("INKASSO_SQL_VM_SPILL") == "1"
+                else "4GB",
             },
         ) as db,
     ):
