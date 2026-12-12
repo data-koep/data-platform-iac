@@ -1,6 +1,7 @@
 """Enger SQL-Dialekt für die sieben vertrauenswürdigen Gold-Modelle."""
 
 import re
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -84,7 +85,20 @@ def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str], max_limit
 def execute_readonly_duckdb(db_path: Path, sql: str) -> QueryResult:
     safe = validate_readonly_sql(sql, allowed_tables=GOLD)
     path = db_path.resolve(strict=True)
-    with duckdb.connect(str(path), read_only=True, config={"threads": 2}) as db:
+    # Größere Fensterfunktionen müssen auch bei schreibgeschütztem Gold auslagern.
+    with (
+        tempfile.TemporaryDirectory(prefix="gold-spill-") as spill,
+        duckdb.connect(
+            str(path),
+            read_only=True,
+            config={
+                "threads": 2,
+                "memory_limit": "3GB",
+                "temp_directory": spill,
+                "max_temp_directory_size": "4GB",
+            },
+        ) as db,
+    ):
         # dbt-Views lesen Bronze und die Löschliste neben gold.duckdb.
         db.execute("SET allowed_directories = ?", [[str(path.parent / "bronze") + "/"]])
         db.execute("SET allowed_paths = ?", [[str(path.parent / "erased.json")]])

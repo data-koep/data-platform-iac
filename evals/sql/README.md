@@ -54,6 +54,10 @@ Vom sauberen synchronen main-Checkout mit `VM` als SSH-Ziel und passendem
 Betreiberzugriff ausführen. Die Pipeline überträgt die Eval-Dateien und das
 gepinnt installierte SQLGlot ausschließlich ins temporäre Container-Dateisystem.
 Dort ist Python 3.12 vorhanden. Der Daten-Mount bleibt schreibgeschützt.
+Für die Auslagerung erhält jede Abfrage ein eigenes temporäres Verzeichnis.
+DuckDB darf bis zu 3 GB Arbeitsspeicher und 4 GB Auslagerungsplatz nutzen.
+Das anonyme Docker-Volume unter `/tmp` nutzt Plattenplatz und wird bei
+Containerende durch `--rm` entfernt. Vor dem Lauf freien Platz prüfen.
 
 ```bash
 set -eo pipefail
@@ -62,7 +66,7 @@ tar --exclude=__pycache__ -czf - evals/sql/{run_eval.py,blocked.txt,golden_sql.j
   stacks/rag/{embedder,hybrid_index,router,sql_gate}.py -C "$pkg" sqlglot |
   ssh "$VM" 'sudo -n flock -n /var/lib/inkasso-locks/inkasso-run-tick.lock \
     docker run --rm -i --network none --read-only --user 1000:1000 --cap-drop ALL \
-    --security-opt no-new-privileges:true --memory 5g --tmpfs /tmp:size=256m \
+    --security-opt no-new-privileges:true --memory 5g -v /tmp \
     -v /srv/data/analytics:/data:ro homelab-inkasso-analytics:0.1.0 \
     sh -ec "cd /tmp && tar -xzf - && python evals/sql/run_eval.py --db /data/gold.duckdb"'
 ```
