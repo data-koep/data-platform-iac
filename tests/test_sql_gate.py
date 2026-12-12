@@ -125,3 +125,33 @@ def test_bronze_view(gold: Path) -> None:
         db.execute("DROP TABLE fct_zahlungen")
         db.read_parquet(str(bronze / "zahlungen.parquet")).create_view("fct_zahlungen")
     assert runner.scalar(gold, "SELECT count(*) FROM fct_zahlungen") == 5
+
+
+@pytest.mark.parametrize("restrict_spill", [False, True])
+def test_readonly_spill(gold: Path, monkeypatch: pytest.MonkeyPatch, restrict_spill: bool) -> None:
+    with duckdb.connect(str(gold)) as db:
+        db.execute("DROP TABLE fct_zahlungen")
+        db.execute("""CREATE VIEW fct_zahlungen AS
+            SELECT row_number() OVER (ORDER BY md5(i::VARCHAR)) AS n
+            FROM range(250000) AS t(i)""")
+    # Blockiert DuckDBs Standardpfad auch wenn CI als root läuft.
+    reserved = gold.with_suffix(".duckdb.tmp")
+    reserved.write_text("read-only")
+    connect = duckdb.connect
+
+    def constrained(
+        path: str, *, read_only: bool, config: dict[str, int | str]
+    ) -> duckdb.DuckDBPyConnection:
+        assert config["max_temp_directory_size"] == "4GB"
+        if restrict_spill:
+            config["max_temp_directory_size"] = "1MB"
+        return connect(path, read_only=read_only, config={**config, "memory_limit": "32MB"})
+
+    monkeypatch.setattr(duckdb, "connect", constrained)
+    sql = "SELECT max(n) FROM fct_zahlungen"
+    if restrict_spill:
+        with pytest.raises(duckdb.OutOfMemoryException, match="max_temp_directory_size"):
+            runner.scalar(gold, sql)
+    else:
+        assert runner.scalar(gold, sql) == 250000
+    assert reserved.read_text() == "read-only"
