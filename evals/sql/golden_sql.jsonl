@@ -1,0 +1,15 @@
+{"question":"Wie viele Akten gibt es am letzten Stichtag?","sql":"SELECT COUNT(DISTINCT akte_id) FROM fct_akten_stichtag WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"1"}
+{"question":"Wie hoch ist der Restbetrag am ersten Stichtag?","sql":"SELECT SUM(gesamt-getilgt) FROM fct_akten_stichtag WHERE stichtag=(SELECT MIN(stichtag) FROM fct_akten_stichtag)","expected":"0.00"}
+{"question":"Wie hoch ist der Restbetrag am letzten Stichtag?","sql":"SELECT SUM(gesamt-getilgt) FROM fct_akten_stichtag WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"156.00"}
+{"question":"Wie hoch ist die Tilgung am ersten Stichtag?","sql":"SELECT SUM(getilgt) FROM fct_forderungskomponenten WHERE stichtag=(SELECT MIN(stichtag) FROM fct_akten_stichtag)","expected":"150.00"}
+{"question":"Wie hoch ist die Bruttoforderung am letzten Stichtag?","sql":"SELECT SUM(gesamt) FROM fct_akten_stichtag WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"156.00"}
+{"question":"Wie hoch ist die Summe der Mahngebühren am letzten Stichtag?","sql":"SELECT SUM(mahngebuehren_eur) FROM fct_forderungen WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"6.00"}
+{"question":"Wie hoch ist die Inkassovergütung am letzten Stichtag?","sql":"SELECT SUM(inkassoverguetung_eur) FROM fct_forderungen WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"48.75"}
+{"question":"Wie hoch ist die offene Hauptforderung am letzten Stichtag?","sql":"SELECT SUM(offen) FROM fct_forderungskomponenten WHERE tilgungsrang=4 AND stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"100.25"}
+{"question":"Wie hoch ist die Summe der offenen Verzugszinsen am letzten Stichtag?","sql":"SELECT SUM(offen) FROM fct_forderungskomponenten WHERE tilgungsrang=3 AND stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"1.00"}
+{"question":"Wie hoch ist der Nettozahlungseingang am letzten Stichtag?","sql":"SELECT SUM(betrag_eur) FROM fct_zahlungen WHERE stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"0.00"}
+{"question":"Wie hoch ist die Summe negativer Zahlungen mit Stornobezug am letzten Stichtag?","sql":"SELECT SUM(betrag_eur) FROM fct_zahlungen WHERE storno_von_zahlung_id IS NOT NULL AND betrag_eur<0 AND stichtag=(SELECT MAX(stichtag) FROM fct_akten_stichtag)","expected":"-150.00"}
+{"question":"Wie viele Zahlungen gibt es am ersten Stichtag?","sql":"SELECT COUNT(DISTINCT zahlung_id) FROM fct_zahlungen WHERE stichtag=(SELECT MIN(stichtag) FROM fct_akten_stichtag)","expected":"1"}
+{"question":"Wie viele Saldenänderungen gibt es insgesamt?","sql":"SELECT COUNT(akte_id) FROM int_aktensalden","expected":"2"}
+{"question":"Wie viele Tilgungsrangverletzungen gibt es insgesamt?","sql":"SELECT COUNT(forderung_id) FROM tilgungsrang_verletzungen","expected":"0"}
+{"question":"Wie viele Adressversionen von Schuldner 1 enthalten noch Adressdaten?","sql":"SELECT COUNT(*) FROM dim_adresse_scd2 WHERE schuldner_id=1 AND (strasse IS NOT NULL OR hausnummer IS NOT NULL OR plz IS NOT NULL OR ort IS NOT NULL)","expected":"0"}
