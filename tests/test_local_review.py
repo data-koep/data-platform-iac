@@ -623,3 +623,9 @@ def test_ergo_aws_profile_cost_overview_and_ticket_price_tag(
     assert rc_pr == 0
     body = capsys.readouterr().out
     assert "`$0.0100`, Ticket #42 `$0.0200` (2x)" in body
+
+    # Unbepreistes Modell darf kein falsches `$0.0000` im Preistag ausgeben
+    unpriced = lr.summarize_cost_entries(
+        [{"issue": "99", "model": "custom-model", "input_tokens": 500, "output_tokens": 100}]
+    )
+    assert "unbekannt" in lr.format_price_tag(unpriced, issue="99")

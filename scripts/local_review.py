@@ -537,10 +537,13 @@ def format_price_tag(
         f"{format_tokens(summary['input_tokens'])} in / "
         f"{format_tokens(summary['output_tokens'])} out"
     )
-    return (
-        f"Review-Kosten {label}: {format_usd(summary['cost_usd'])} "
-        f"({summary['count']}x {model_str} | {tokens})"
-    )
+    if summary["priced_count"] == 0:
+        cost_str = "unbekannt"
+    elif summary["priced_count"] < summary["count"]:
+        cost_str = f"{format_usd(summary['cost_usd'])}+"
+    else:
+        cost_str = format_usd(summary["cost_usd"])
+    return f"Review-Kosten {label}: {cost_str} ({summary['count']}x {model_str} | {tokens})"
 
 
 def fetch_aws_credits(profile: str, *, aws_bin: str = "aws") -> dict[str, Any] | None:
@@ -815,7 +818,7 @@ def run_ergo_review(
                 env=_aws_subprocess_env(),
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=210,
                 check=True,
             )
         data = json.loads(proc.stdout)
