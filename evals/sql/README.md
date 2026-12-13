@@ -61,8 +61,20 @@ Nur für diesen VM-Lauf erhöht `INKASSO_SQL_VM_SPILL=1` das zweite Limit auf
 Referenzen 4 und 14 in Einzelmessungen bis zu 15,43 bzw. 15,38 GB.
 Die Abfragen laufen nacheinander. Das anonyme Docker-Volume unter `/tmp`
 nutzt Plattenplatz und wird bei Containerende durch `--rm` entfernt.
-Vorher auf VM und Proxmox-Thin-Pool mindestens 20 GB plus Betriebsreserve
-prüfen. Bis zum nächsten Dagu-Tick über eine Stunde Zeit lassen.
+Bis zum nächsten Dagu-Tick über eine Stunde Zeit lassen.
+
+Vorab im Gast mit `df -h /var/lib/docker` Platz für 20 GB plus Betriebsreserve
+prüfen. Das Limit gilt je Abfrage. Über den ganzen Lauf kann der Thin-Pool
+mehr belegen, wenn gelöschte Blöcke im Gast auf dem Host reserviert bleiben.
+Auf VM 103 mit `findmnt -no OPTIONS /` den Mount mit `discard` prüfen, auf
+Proxmox mit `qm config 103` das Laufwerk mit `discard=on` und mit
+`lvs -o lv_size,data_percent,metadata_percent,discards pve/data` den Pool mit
+`passdown`. Ohne nachgewiesene Rückgabe zwischen den Abfragen den Lauf auslassen.
+Vor dem Start und während des Laufs die freie Poolkapazität aus Größe und
+Belegungsanteil kontrollieren. Für den Start 20 GB plus die
+[Snapshot-Reserve von 14 GiB](../../docs/adr/0001-platform-architecture-and-workflow.md)
+und einen Abbruchpuffer einplanen. Bei weniger als 20 GiB freiem Pool oder
+ausbleibender Rückgabe den Eval-Container stoppen.
 
 ```bash
 set -eo pipefail
