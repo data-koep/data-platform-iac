@@ -68,3 +68,8 @@ Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut
 ## 2026-12-11 – Lokale Workflow-Prüfungen
 
 Das Gate bindet die Evidenz an HEAD, Merge-Base und einen sauberen Arbeitsbaum. Ein roter Lauf entfernt den alten Nachweis. Ergo wurde mit simulierten API-Antworten geprüft. Der Live-Vergleich mit Codex steht aus.
+
+## 2026-12-13 – Harness-Änderung: Ergo-Bedrock-Profil, Kosten-Tracking & Ticket-Preistag (`CRITICAL`)
+- **Plattform- & Betriebs-Erkenntnis:** Der erste echte Live-Aufruf gegen Amazon Bedrock (`global.amazon.ergo-1.0` in `eu-north-1` über `aws login`-Profil `homelab`) deckte sofort drei Lücken der rein gemockten Ergo-Anbindung auf: (1) `ergo-1.0` liefert vor dem Textblock einen `reasoningContent`-Block (ohne `"text"`-Key), was vorher auf `KeyError` lief; (2) Bedrock legt Prompts automatisch im `cacheWriteInputTokens`-Bucket ab, weshalb reine `inputTokens`-Anzeigen verzerrt waren; (3) ohne `--cli-read-timeout 180` greift bei längeren Diffs das 60-s-CLI-Timeout mit automatischem Retry und doppelter Abrechnung.
+- **KI-Harness-Beobachtung:** Über `aws bedrock-runtime converse` (ohne neue Python-Dependencies), lokales Kosten-Ledger (`.git/review-costs.jsonl`), kostenlose Guthaben-Abfrage (`aws freetier get-account-plan-state`) und `--cost` / `pr_link.py` lassen sich Einzel- und Ticket-Kosten direkt als Preistag am PR/Issue dokumentieren. Hinweis aus dem Live-Lauf: Ergo 1.0 meldete Python-3.14-PEP-758 (`except A, B:`) noch als P1-False-Positive.
+- **Nächste Hypothese:** Durch das direkte Preistag pro Ticket/PR bleiben Review-Kosten bei mehrstufigen Cross-Model-Reviews transparent und im Free-Tier-Budget planbar.
