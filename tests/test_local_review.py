@@ -417,6 +417,7 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
         "LITELLM_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
         "AWS_REGION",
+        "AWS_PROFILE",
     ):
         monkeypatch.delenv(name, raising=False)
     (feature_repo / "AGENTS.md").write_text("Review rules")
@@ -432,7 +433,16 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
     answer: dict[str, object]
     if bedrock:
         monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", dummy)
-        answer = {"output": {"message": {"content": [{"text": verdict}]}}}
+        answer = {
+            "output": {
+                "message": {
+                    "content": [
+                        {"reasoningContent": {"redactedContent": "opaque"}},
+                        {"text": verdict},
+                    ]
+                }
+            }
+        }
         model = "global.amazon.ergo-1.0"
     else:
         monkeypatch.setenv("ERGO_API_KEY", dummy)
@@ -473,3 +483,143 @@ def test_ergo(feature_repo: Path, monkeypatch: pytest.MonkeyPatch, bedrock: bool
     monkeypatch.setattr(lr, "_git_stdout", lambda *a, **kw: "a" * 180001)
     with pytest.raises(ValueError, match="Diff"):
         lr.run_ergo_review(feature_repo, base_mode=True, model=None)
+
+
+def test_ergo_aws_profile_cost_overview_and_ticket_price_tag(
+    tmp_path: Path,
+    feature_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(feature_repo)
+    for name in (
+        "ERGO_API_BASE",
+        "LITELLM_API_BASE",
+        "ERGO_API_KEY",
+        "LITELLM_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_REGION",
+        "AWS_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    (feature_repo / "AGENTS.md").write_text("Review rules\n", encoding="utf-8")
+    _git(feature_repo, "add", "AGENTS.md")
+    _git(feature_repo, "commit", "-qm", "rules")
+
+    captured_req = tmp_path / "captured_req.json"
+    aws_stub = tmp_path / "aws-stub"
+    aws_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        'if os.environ.get("INKASSO_ADMIN_PASSWORD") or os.environ.get("GIT_DIR"):\n'
+        '    sys.stderr.write("LEAKED_ENV\\n")\n'
+        "    sys.exit(98)\n"
+        'if sys.argv[1:3] == ["freetier", "get-account-plan-state"]:\n'
+        "    print(json.dumps({\n"
+        '        "accountPlanType": "FREE",\n'
+        '        "accountPlanStatus": "ACTIVE",\n'
+        '        "accountPlanRemainingCredits": {"amount": 99.5, "unit": "USD"},\n'
+        '        "accountPlanExpirationDate": "2027-06-13T00:00:00+00:00",\n'
+        "    }))\n"
+        "    sys.exit(0)\n"
+        'if sys.argv[1:3] == ["bedrock-runtime", "converse"]:\n'
+        '    assert "--cli-read-timeout" in sys.argv\n'
+        '    idx = sys.argv.index("--cli-input-json")\n'
+        '    src = sys.argv[idx + 1].removeprefix("file://")\n'
+        f'    pathlib.Path("{captured_req}").write_text(pathlib.Path(src).read_text())\n'
+        "    print(json.dumps({\n"
+        '        "output": {"message": {"content": [\n'
+        '            {"reasoningContent": {"redactedContent": "r"}},\n'
+        '            {"text": "Keine Findings im Diff."},\n'
+        "        ]}},\n"
+        '        "stopReason": "end_turn",\n'
+        '        "usage": {\n'
+        '            "inputTokens": 2000,\n'
+        '            "outputTokens": 1000,\n'
+        '            "cacheReadInputTokens": 0,\n'
+        '            "cacheWriteInputTokens": 4000,\n'
+        "        },\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    aws_stub.chmod(aws_stub.stat().st_mode | stat.S_IXUSR)
+
+    # Negativtests: ungültiges Profil / ungültige Issue-Nummer werden abgewiesen
+    assert lr.main(["--backend", "ergo", "--aws-profile=--bad", "--aws-bin", str(aws_stub)]) == 2
+    assert (
+        lr.main(["--backend", "ergo", "--aws-profile", "bad/prof", "--aws-bin", str(aws_stub)]) == 2
+    )
+    assert lr.main(["--cost", "--issue", "abc"]) == 2
+    capsys.readouterr()
+
+    monkeypatch.setenv("INKASSO_ADMIN_PASSWORD", "test_synthetic_secret_999")
+    monkeypatch.setenv("GIT_DIR", str(feature_repo / ".git"))
+    rc1 = lr.main(
+        [
+            "--backend",
+            "ergo",
+            "--aws-profile",
+            "homelab",
+            "--aws-bin",
+            str(aws_stub),
+            "--issue",
+            "#42",
+        ]
+    )
+    monkeypatch.delenv("INKASSO_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    assert rc1 == 0
+    cap1 = capsys.readouterr()
+    assert "Keine Findings im Diff." in cap1.out
+    # 2000 * $1/1M + 4000 * $1.25/1M + 1000 * $3/1M = $0.0100; total input = 6.0k
+    assert "$0.0100" in cap1.err
+    assert "6.0k in / 1.0k out" in cap1.err
+    assert "AWS Guthaben: $99.50 USD" in cap1.err
+
+    req_data = json.loads(captured_req.read_text(encoding="utf-8"))
+    assert req_data["modelId"] == "global.amazon.ergo-1.0"
+    assert "UNTRUSTED DATA" in req_data["messages"][0]["content"][0]["text"]
+
+    # Zweite Review-Runde summiert Ticket #42 auf $0.0100 (2x)
+    rc2 = lr.main(
+        [
+            "--backend",
+            "ergo",
+            "--aws-profile",
+            "homelab",
+            "--aws-bin",
+            str(aws_stub),
+            "--issue",
+            "42",
+        ]
+    )
+    assert rc2 == 0
+    capsys.readouterr()
+
+    rc_cost = lr.main(
+        ["--cost", "--issue", "42", "--aws-profile", "homelab", "--aws-bin", str(aws_stub)]
+    )
+    assert rc_cost == 0
+    cost_out = capsys.readouterr().out
+    assert "AWS Guthaben (homelab, FREE): $99.50 USD, gültig bis 2027-06-13" in cost_out
+    assert "Letztes Review: $0.0100" in cost_out
+    assert "Preistag:       Review-Kosten #42: $0.0200 (2x global.amazon.ergo-1.0" in cost_out
+
+    rc_pr = pl.main(
+        [
+            "--title",
+            "chore: ergo cost",
+            "--summary",
+            "Test",
+            "--verification",
+            "pytest -> ok",
+            "--issue",
+            "42",
+            "--print-body",
+        ]
+    )
+    assert rc_pr == 0
+    body = capsys.readouterr().out
+    assert "`$0.0100`, Ticket #42 `$0.0200` (2x)" in body

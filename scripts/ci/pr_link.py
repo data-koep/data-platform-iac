@@ -26,6 +26,7 @@ _GITHUB_REMOTE_RE = re.compile(
 
 _LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _LOCAL_REVIEW_STATE_FILE = "local-review.json"
+_REVIEW_COST_LEDGER_FILE = "review-costs.jsonl"
 _CLOSING_DIRECTIVE_RE = re.compile(
     r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)"
     r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b"
@@ -89,12 +90,71 @@ def _query_remote_ref_sha(ref_name: str, *, cwd: str | None = None) -> str | Non
     return None
 
 
+def _nonneg_float(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val) if val >= 0 else None
+    return None
+
+
+def _format_usd_compact(amount: float) -> str:
+    return f"${amount:.2f}" if amount >= 1.0 else f"${amount:.4f}"
+
+
+def _format_review_cost_part(
+    git_dir: Path, data: dict[str, object], *, issue: str | None = None
+) -> str:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return ""
+    cost = _nonneg_float(usage.get("cost_usd"))
+    if cost is None:
+        return ""
+    part = f", `{_format_usd_compact(cost)}`"
+
+    effective_issue = (issue or "").strip().lstrip("#") or str(data.get("issue") or "").strip()
+    branch = str(data.get("branch") or "").strip()
+    ledger = git_dir / _REVIEW_COST_LEDGER_FILE
+    if not ledger.is_file():
+        return part
+    try:
+        lines = ledger.read_text(encoding="utf-8").splitlines()
+    except OSError, UnicodeDecodeError:
+        return part
+    issue_total = 0.0
+    issue_count = 0
+    branch_total = 0.0
+    branch_count = 0
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        item_cost = _nonneg_float(item.get("cost_usd"))
+        if item_cost is None:
+            continue
+        if effective_issue and str(item.get("issue") or "").strip() == effective_issue:
+            issue_total += item_cost
+            issue_count += 1
+        if branch and str(item.get("branch") or "") == branch:
+            branch_total += item_cost
+            branch_count += 1
+    if issue_count > 1:
+        part += f", Ticket #{effective_issue} `{_format_usd_compact(issue_total)}` ({issue_count}x)"
+    elif branch_count > 1:
+        label = f"Ticket #{effective_issue}" if effective_issue else "Branch"
+        part += f", {label} `{_format_usd_compact(branch_total)}` ({branch_count}x)"
+    return part
+
+
 def load_local_review_evidence(
     git_dir: Path,
     *,
     head_sha: str,
     base_branch: str,
     expected_merge_base: str | None = None,
+    issue: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Lädt ein aktuelles, sauberes lokales Review aus `.git/local-review.json`."""
     state_path = git_dir / _LOCAL_REVIEW_STATE_FILE
@@ -153,12 +213,13 @@ def load_local_review_evidence(
 
     model = neutralize_issue_closing_keywords(str(data.get("model") or "").strip())
     model_part = f", `{model}`" if model else ""
+    cost_part = _format_review_cost_part(git_dir, data, issue=issue)
     label = (
         "Ergo-1.0"
         if data.get("backend") == "ergo" or data.get("tool") == "ergo-api"
         else "Codex CLI"
     )
-    return f"{label} lokal (`{current_sha[:8]}`, `{scope}`{model_part}): {summary}", None
+    return f"{label} lokal (`{current_sha[:8]}`, `{scope}`{model_part}{cost_part}): {summary}", None
 
 
 def load_gate_evidence(
@@ -204,6 +265,7 @@ def _try_load_repo_local_review(
     head_branch: str | None = None,
     require_remote_head_sync: bool = False,
     gate: bool = False,
+    issue: str | None = None,
     cwd: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Liest `.git/local-review.json` des aktuellen Repos ohne bestehende Git-Mocks zu brechen."""
@@ -265,12 +327,19 @@ def _try_load_repo_local_review(
                 "ausführen und Review gegen aktuellen Basis-Stand prüfen.",
             )
 
-    loader = load_gate_evidence if gate else load_local_review_evidence
-    return loader(
+    if gate:
+        return load_gate_evidence(
+            git_dir,
+            head_sha=head_sha,
+            base_branch=base_branch,
+            expected_merge_base=merge_base,
+        )
+    return load_local_review_evidence(
         git_dir,
         head_sha=head_sha,
         base_branch=base_branch,
         expected_merge_base=merge_base,
+        issue=issue,
     )
 
 
@@ -397,6 +466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.base,
             head_branch=branch,
             require_remote_head_sync=not args.print_body,
+            issue=args.issue,
         )
         if stale_note:
             sys.stderr.write(stale_note + "\n")
