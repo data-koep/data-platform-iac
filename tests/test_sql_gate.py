@@ -128,7 +128,14 @@ def test_bronze_view(gold: Path) -> None:
 
 
 @pytest.mark.parametrize("restrict_spill", [False, True])
-def test_readonly_spill(gold: Path, monkeypatch: pytest.MonkeyPatch, restrict_spill: bool) -> None:
+@pytest.mark.parametrize(("flag", "limit"), [(None, "4GB"), ("1", "20GB"), ("99GB", "4GB")])
+def test_readonly_spill(
+    gold: Path, monkeypatch: pytest.MonkeyPatch, restrict_spill: bool, flag: str | None, limit: str
+) -> None:
+    if flag is None:
+        monkeypatch.delenv("INKASSO_SQL_VM_SPILL", raising=False)
+    else:
+        monkeypatch.setenv("INKASSO_SQL_VM_SPILL", flag)
     with duckdb.connect(str(gold)) as db:
         db.execute("DROP TABLE fct_zahlungen")
         db.execute("""CREATE VIEW fct_zahlungen AS
@@ -142,7 +149,7 @@ def test_readonly_spill(gold: Path, monkeypatch: pytest.MonkeyPatch, restrict_sp
     def constrained(
         path: str, *, read_only: bool, config: dict[str, int | str]
     ) -> duckdb.DuckDBPyConnection:
-        assert config["max_temp_directory_size"] == "4GB"
+        assert config["max_temp_directory_size"] == limit
         if restrict_spill:
             config["max_temp_directory_size"] = "1MB"
         return connect(path, read_only=read_only, config={**config, "memory_limit": "32MB"})

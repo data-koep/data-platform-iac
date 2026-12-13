@@ -55,9 +55,26 @@ Betreiberzugriff ausführen. Die Pipeline überträgt die Eval-Dateien und das
 gepinnt installierte SQLGlot ausschließlich ins temporäre Container-Dateisystem.
 Dort ist Python 3.12 vorhanden. Der Daten-Mount bleibt schreibgeschützt.
 Für die Auslagerung erhält jede Abfrage ein eigenes temporäres Verzeichnis.
-DuckDB darf bis zu 3 GB Arbeitsspeicher und 4 GB Auslagerungsplatz nutzen.
-Das anonyme Docker-Volume unter `/tmp` nutzt Plattenplatz und wird bei
-Containerende durch `--rm` entfernt. Vor dem Lauf freien Platz prüfen.
+DuckDB nutzt bis zu 3 GB Arbeitsspeicher und standardmäßig 4 GB Auslagerungsplatz.
+Nur für diesen VM-Lauf erhöht `INKASSO_SQL_VM_SPILL=1` das zweite Limit auf
+20 GB je Abfrage. Bei 14 Abschlüssen vom 06. bis 19.01.2026 belegten die
+Referenzen 4 und 14 in Einzelmessungen bis zu 15,43 bzw. 15,38 GB.
+Die Abfragen laufen nacheinander. Das anonyme Docker-Volume unter `/tmp`
+nutzt Plattenplatz und wird bei Containerende durch `--rm` entfernt.
+Bis zum nächsten Dagu-Tick über eine Stunde Zeit lassen.
+
+Vorab im Gast mit `df -h /var/lib/docker` Platz für 20 GB plus Betriebsreserve
+prüfen. Das Limit gilt je Abfrage. Über den ganzen Lauf kann der Thin-Pool
+mehr belegen, wenn gelöschte Blöcke im Gast auf dem Host reserviert bleiben.
+Auf VM 103 mit `findmnt -no OPTIONS /` den Mount mit `discard` prüfen, auf
+Proxmox mit `qm config 103` das Laufwerk mit `discard=on` und mit
+`lvs -o lv_size,data_percent,metadata_percent,discards pve/data` den Pool mit
+`passdown`. Ohne nachgewiesene Rückgabe zwischen den Abfragen den Lauf auslassen.
+Vor dem Start und während des Laufs die freie Poolkapazität aus Größe und
+Belegungsanteil kontrollieren. Für den Start 20 GB plus die
+[Snapshot-Reserve von 14 GiB](../../docs/adr/0001-platform-architecture-and-workflow.md)
+und einen Abbruchpuffer einplanen. Bei weniger als 20 GiB freiem Pool oder
+ausbleibender Rückgabe den Eval-Container stoppen.
 
 ```bash
 set -eo pipefail
@@ -66,7 +83,7 @@ tar --exclude=__pycache__ -czf - evals/sql/{run_eval.py,blocked.txt,golden_sql.j
   stacks/rag/{embedder,hybrid_index,router,sql_gate}.py -C "$pkg" sqlglot |
   ssh "$VM" 'sudo -n flock -n /var/lib/inkasso-locks/inkasso-run-tick.lock \
     docker run --rm -i --network none --read-only --user 1000:1000 --cap-drop ALL \
-    --security-opt no-new-privileges:true --memory 5g -v /tmp \
+    --security-opt no-new-privileges:true --memory 5g -v /tmp -e INKASSO_SQL_VM_SPILL=1 \
     -v /srv/data/analytics:/data:ro homelab-inkasso-analytics:0.1.0 \
-    sh -ec "cd /tmp && tar -xzf - && python evals/sql/run_eval.py --db /data/gold.duckdb"'
+    sh -ec "cd /tmp && tar -xzf - && timeout 3600 python evals/sql/run_eval.py --db /data/gold.duckdb"'
 ```
