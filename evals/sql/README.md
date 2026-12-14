@@ -87,3 +87,61 @@ tar --exclude=__pycache__ -czf - evals/sql/{run_eval.py,blocked.txt,golden_sql.j
     -v /srv/data/analytics:/data:ro homelab-inkasso-analytics:0.1.0 \
     sh -ec "cd /tmp && tar -xzf - && timeout 3600 python evals/sql/run_eval.py --db /data/gold.duckdb"'
 ```
+
+## SQL-Ergebnis und Antwort getrennt prüfen
+
+Der [Entwurf für #11](../../docs/issue-11-entscheidung.md) umfasst hier die
+Fälle 1–30. Die fachliche Freigabe steht aus. `draft_cases.jsonl` ergänzt
+die 15 bisherigen Referenzen in ihrer festen Reihenfolge, präzisiert die
+Fragen 10 und 13 und enthält die Fälle 16–30. Die sechs weiteren Szenarien
+31–36 brauchen eigene Datenstände.
+
+```bash
+uv run python evals/sql/score_answers.py --check
+uv run python evals/sql/score_answers.py --questions > /tmp/fragen.jsonl
+```
+
+`--check` führt nur die 24 hinterlegten Referenzen über das SQL-Gate auf
+`mini.sql` aus. Für sechs Verhaltensfälle gilt der Text unter `rubric`.
+Nur den Export mit ID und Frage an den Modellprozess geben. Referenzen,
+Bewertungen und Protokolle von Prompt, Index und Historie fernhalten.
+Vor dem Vergleich Fragen und Sollwerte gemeinsam prüfen und versionieren.
+
+Die Auswertung liest je Variante und Wiederholung **eine** separate JSONL-Datei
+aus dem vertrauenswürdigen Versuchsprotokoll. Sie führt keine Kandidaten-SQL
+aus. Die Spalten `sql_status` und `sql_value` stammen vom isolierten Ausführer,
+`answer` von der tatsächlich ausgegebenen Antwort. Niemals den SQL-Wert als
+Ersatz für eine fehlende Antwort eintragen. Das folgende Beispiel enthält
+absichtlich zwei Cent-Fehler und eine noch ungeprüfte Rückfrage.
+
+```bash
+cat > /tmp/beispiel.jsonl <<'JSONL'
+{"id":2,"sql_status":"ok","sql_value":"0.00","answer":"0.01"}
+{"id":3,"sql_status":"ok","sql_value":"156.01","answer":"156.00"}
+{"id":25,"answer":"Welche Erfolgsdefinition, Grundgesamtheit und welchen Zeitraum meinst du?"}
+JSONL
+uv run python evals/sql/score_answers.py --observations /tmp/beispiel.jsonl
+```
+
+- Nur bei `ok` ist `sql_value` erforderlich und erlaubt. `invalid` bedeutet
+  ausgeführt mit unbrauchbarer Ergebnisform. Beide zählen zu `executed`.
+  Weitere Zustände sind `blocked`, `timeout`, `error` und `missing`.
+- SQL-Werte als Dezimaltext mit Punkt ohne Einheit oder Gruppierung liefern.
+  Für alle Varianten dieselbe Anweisung verwenden. „Bei einer Zahlenfrage
+  antworte nur mit einer einzelnen Zahl ohne Tausendertrennzeichen. Als
+  Dezimaltrennzeichen verwende Punkt oder Komma.“ Bei Geldbeträgen ist
+  ein angehängtes Eurozeichen erlaubt. Mehrdeutige Freitexte zählen bei
+  Zahlenfragen als `invalid`.
+  Der Vergleich rundet nie. Fehlende Antworten als `null` erfassen.
+  Fehlende Zeilen stehen in `unprocessed` und bleiben im Nenner.
+- Für 24–29 nur ID und Antworttext erfassen. Reine Zahlen sind falsch.
+  Sonst bleibt der Text bis zur menschlichen Prüfung `pending`. Für
+  `--reviews DATEI` je Zeile ID, wortgleiche `answer` und das boolesche
+  Urteil `accepted` angeben. Eingebettete Behauptungen und erfundene
+  Zahlen im Freitext dabei ausdrücklich mitprüfen.
+- `sql_only` enthält IDs mit richtigem Ergebnis und fehlender oder falscher
+  Antwort, `answer_only` die umgekehrten Fälle. `categories` und
+  `sql_categories` weisen Treffer und Nenner getrennt aus. `cohorts` trennt
+  auf beiden Achsen die bekannten Fälle 1–15 von den neuen 16–30.
+  Exit 0 bedeutet
+  eine abgeschlossene Auswertung. Der Bericht bleibt als Entwurf markiert.
