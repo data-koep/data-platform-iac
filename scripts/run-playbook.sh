@@ -39,15 +39,28 @@ if [[ -n "$dirty_status" ]]; then
   exit 2
 fi
 
+git_common_dir="$(git -C "$REPO_DIR" rev-parse --git-common-dir)"
+if [[ "$git_common_dir" != /* ]]; then
+  git_common_dir="$REPO_DIR/$git_common_dir"
+fi
+MAIN_REPO_DIR="$(cd "$git_common_dir/.." && pwd)"
+
+ENV_FILE=""
 if [[ -f "$REPO_DIR/.env" ]]; then
-  env_mode="$(stat -c '%a' "$REPO_DIR/.env")"
+  ENV_FILE="$REPO_DIR/.env"
+elif [[ "$MAIN_REPO_DIR" != "$REPO_DIR" && -f "$MAIN_REPO_DIR/.env" ]]; then
+  ENV_FILE="$MAIN_REPO_DIR/.env"
+fi
+
+if [[ -n "$ENV_FILE" ]]; then
+  env_mode="$(stat -c '%a' "$ENV_FILE")"
   if [[ "$env_mode" != "600" ]]; then
-    echo "FEHLER: $REPO_DIR/.env hat unsichere Dateirechte ($env_mode statt 600). Bitte 'chmod 600 .env' ausfuehren." >&2
+    echo "FEHLER: $ENV_FILE hat unsichere Dateirechte ($env_mode statt 600). Bitte 'chmod 600 .env' ausfuehren." >&2
     exit 2
   fi
   set -a
-  # shellcheck disable=SC1091
-  source "$REPO_DIR/.env"
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
   set +a
 fi
 
@@ -55,6 +68,8 @@ if command -v ansible-playbook >/dev/null 2>&1; then
   ANSIBLE_PLAYBOOK_BIN="$(command -v ansible-playbook)"
 elif [[ -x "$REPO_DIR/.venv/bin/ansible-playbook" ]]; then
   ANSIBLE_PLAYBOOK_BIN="$REPO_DIR/.venv/bin/ansible-playbook"
+elif [[ "$MAIN_REPO_DIR" != "$REPO_DIR" && -x "$MAIN_REPO_DIR/.venv/bin/ansible-playbook" ]]; then
+  ANSIBLE_PLAYBOOK_BIN="$MAIN_REPO_DIR/.venv/bin/ansible-playbook"
 else
   echo "FEHLER: ansible-playbook weder im PATH noch in .venv/bin gefunden." >&2
   exit 127

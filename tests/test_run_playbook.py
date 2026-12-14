@@ -186,3 +186,71 @@ def test_synced_main_proxmox_playbooks_skip_autosnapshot(
     assert res.returncode == 0, res.stderr
     calls = log_file.read_text(encoding="utf-8").splitlines()
     assert calls == [f"{playbook} --check --diff", f"{playbook} --diff"]
+
+
+def test_linked_worktree_uses_main_repo_env_and_venv_fallback(tmp_path: Path) -> None:
+    work_dir, _bin_dir, log_file = _create_sandbox_repo(tmp_path)
+
+    # .venv + .env liegen ausschließlich im Haupt-Repo, nicht im verknüpften Worktree
+    venv_bin = work_dir / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_ansible = venv_bin / "ansible-playbook"
+    fake_ansible.write_text(
+        f'#!/usr/bin/env bash\nprintf \'%s|%s\\n\' "${{WT_ENV_SENTINEL:-}}" "$*" >> {log_file}\n',
+        encoding="utf-8",
+    )
+    fake_ansible.chmod(0o755)
+
+    env_file = work_dir / ".env"
+    env_file.write_text("WT_ENV_SENTINEL=from_main_env\n", encoding="utf-8")
+    env_file.chmod(0o600)
+
+    wt_dir = tmp_path / "wt-feature"
+    _git(work_dir, "worktree", "add", "-b", "feat/worktree-check", str(wt_dir), "main")
+
+    # Isolierter PATH ohne ansible-playbook erzwingt den .venv-Fallback auf das Haupt-Repo
+    clean_bin = tmp_path / "clean-bin"
+    clean_bin.mkdir()
+    for tool in ("bash", "git", "stat", "dirname", "mkdir", "date", "sed", "env"):
+        found = shutil.which(tool)
+        if found:
+            (clean_bin / tool).symlink_to(found)
+    env = os.environ.copy()
+    env["PATH"] = str(clean_bin)
+    res = subprocess.run(
+        [
+            str(clean_bin / "bash"),
+            str(wt_dir / "scripts" / "run-playbook.sh"),
+            "site.yml",
+            "--check",
+            "--diff",
+        ],
+        cwd=wt_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "from_main_env|site.yml --check --diff"
+    ]
+
+    # Negativtest: unsichere .env-Rechte im Haupt-Repo blockieren auch im Worktree
+    env_file.chmod(0o644)
+    blocked = subprocess.run(
+        [
+            str(clean_bin / "bash"),
+            str(wt_dir / "scripts" / "run-playbook.sh"),
+            "site.yml",
+            "--check",
+            "--diff",
+        ],
+        cwd=wt_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert blocked.returncode == 2
+    assert "unsichere Dateirechte" in blocked.stderr

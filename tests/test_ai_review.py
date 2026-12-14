@@ -395,7 +395,6 @@ def test_pr_link_parses_remotes_and_builds_prefilled_url() -> None:
     assert "Refs #1" in params["body"][0]
     assert "Closes #1" not in params["body"][0]
     assert "uv run pytest -> 85 passed" in params["body"][0]
-    assert "- [ ] Bei Issue-Abschluss:" in params["body"][0]
 
     closes_body = pl.build_pr_body(
         issue="1",
@@ -604,37 +603,18 @@ def test_git_paths_with_globs_and_carriage_returns_stay_literal_in_diff(
     assert "LOCKFILE_EXCLUDED_TOKEN" not in diff_text
 
 
-def test_learning_log_auto_checkbox_and_risk_gate_status_note() -> None:
-    assert pl.learning_logs_updated(["docs/learning-log.md", "docs/harness-log.csv"]) is True
-    assert pl.learning_logs_updated(["docs/learning-log.md"]) is False
-
-    checked_body = pl.build_pr_body(
+def test_pr_body_and_risk_gate_omit_legacy_learning_log_nudging() -> None:
+    body = pl.build_pr_body(
         issue="2",
         mode="Pair",
         summary="Test",
         risk_level="LOW",
         verification="pytest ok",
-        learning_logged=True,
     )
-    assert "- [x] Bei Issue-Abschluss:" in checked_body
+    assert "harness-log.csv" not in body
+    assert "learning-log.md" not in body
 
-    # Risk Gate zeigt Status-Hinweis, blockiert aber nicht bei fehlendem Log
-    res_missing = rg.evaluate_pr(["docs/adr/0001-x.md"], "Closes #2", [])
-    assert res_missing.passed is True
-    assert res_missing.learning_log_note is not None
-    assert "noch nicht ergänzt" in res_missing.learning_log_note
-
-    res_present = rg.evaluate_pr(["docs/learning-log.md", "docs/harness-log.csv"], "Closes #2", [])
-    assert res_present.passed is True
-    assert res_present.learning_log_note is not None
-    assert "aktualisiert" in res_present.learning_log_note
-
-    # Eigenständige Harness-/CI-Änderung ohne Closes #n erzeugt ebenfalls einen Hinweis
-    res_harness = rg.evaluate_pr(["scripts/ci/risk_gate.py"], "Refs #3", [])
-    assert res_harness.learning_log_note is not None
-    assert "Harness-/CI-Änderung" in res_harness.learning_log_note
-    assert "noch nicht ergänzt" in res_harness.learning_log_note
-
-    # Reine Doku-/Teil-PRs ohne Closes #n und ohne Harness-Pfade bleiben still
-    res_partial = rg.evaluate_pr(["docs/adr/0001-x.md"], "Refs #3", [])
-    assert res_partial.learning_log_note is None
+    res = rg.evaluate_pr(["scripts/ci/risk_gate.py"], "Closes #2", [])
+    summary = rg.format_summary(res)
+    assert "Learning-Log" not in summary
+    assert "harness-log.csv" not in summary

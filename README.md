@@ -21,5 +21,5 @@ uv run pytest
 
 ## Dokumentation
 - Architektur- & Workflow-Entscheidungen: [docs/adr/0001-platform-architecture-and-workflow.md](docs/adr/0001-platform-architecture-and-workflow.md)
-- Lern- & KI-Harness-Log: [docs/learning-log.md](docs/learning-log.md) & [docs/harness-log.csv](docs/harness-log.csv)
+- Learning Log: [docs/learning-log.md](docs/learning-log.md)
 - Agenten-Leitplanken: [AGENTS.md](AGENTS.md)
