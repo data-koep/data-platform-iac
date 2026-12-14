@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -31,7 +32,36 @@ if str(_CI_DIR) not in sys.path:
 import risk_gate as rg  # noqa: E402 -- lokaler Import aus scripts/ci
 
 REVIEW_STATE_FILENAME = "local-review.json"
+COST_LEDGER_FILENAME = "review-costs.jsonl"
 MAX_STORED_OUTPUT_CHARS = 20_000
+# shortcut: static Ergo-1.0 Bedrock rates (USD/1M tokens), update if AWS changes pricing
+_MODEL_RATES_PER_MTOK: dict[str, dict[str, float]] = {
+    "global.amazon.ergo-1.0": {
+        "input": 1.00,
+        "output": 3.00,
+        "cache_read": 0.03,
+        "cache_write": 1.25,
+    },
+    "amazon.ergo-1.0": {
+        "input": 1.00,
+        "output": 3.00,
+        "cache_read": 0.03,
+        "cache_write": 1.25,
+    },
+    "amazon-ergo-1.0": {
+        "input": 1.00,
+        "output": 3.00,
+        "cache_read": 0.03,
+        "cache_write": 1.25,
+    },
+    "us.amazon.ergo-1.0": {
+        "input": 1.10,
+        "output": 3.30,
+        "cache_read": 0.033,
+        "cache_write": 1.375,
+    },
+}
+_ISSUE_BRANCH_RE = re.compile(r"(?i)(?:^|[/\-_])(?:issue[-_]?|#)(\d+)(?:$|[/\-_])")
 _CLEAN_VERDICT_RE = re.compile(
     r"(?i)^\s*(?:(?:nach\s+prüfung|ergebnis|verdict|summary|fazit)\s*[:\-–]\s*)?"
     r"(?:es\s+wurden\s+)?(?:keine\s+(?:substantiellen\s+)?findings(?:\s+im\s+diff)?|"
@@ -133,6 +163,7 @@ _CODEX_ENV_ALLOW_EXACT = frozenset(
     }
 )
 _CODEX_ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "CODEX_", "OPENAI_", "SNAP")
+_AWS_ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "AWS_")
 
 
 def _snapshot_git_env() -> dict[str, str]:
@@ -140,15 +171,35 @@ def _snapshot_git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in _GIT_REPO_OVERRIDE_VARS}
 
 
-def _codex_subprocess_env() -> dict[str, str]:
-    """Allowlist-Umgebung für `codex`: behält Auth/System, filtert Deployment-Secrets & `GIT_*`."""
+def _filtered_subprocess_env(prefixes: tuple[str, ...]) -> dict[str, str]:
+    """Allowlist-Umgebung für externe CLIs: behält Auth/System, filtert Secrets & `GIT_*`."""
     clean_env: dict[str, str] = {}
     for key, val in os.environ.items():
         if key in _GIT_REPO_OVERRIDE_VARS:
             continue
-        if key in _CODEX_ENV_ALLOW_EXACT or key.startswith(_CODEX_ENV_ALLOW_PREFIXES):
+        if key in _CODEX_ENV_ALLOW_EXACT or key.startswith(prefixes):
             clean_env[key] = val
     return clean_env
+
+
+def _codex_subprocess_env() -> dict[str, str]:
+    return _filtered_subprocess_env(_CODEX_ENV_ALLOW_PREFIXES)
+
+
+def _aws_subprocess_env() -> dict[str, str]:
+    return _filtered_subprocess_env(_AWS_ENV_ALLOW_PREFIXES)
+
+
+def resolve_aws_bin(aws_bin: str = "aws") -> str | None:
+    """Löst das AWS-CLI-Binary inkl. `~/.local/bin/aws`-Fallback auf."""
+    resolved = resolve_codex_bin(aws_bin)
+    if resolved:
+        return resolved
+    if aws_bin == "aws":
+        fallback = Path.home() / ".local" / "bin" / "aws"
+        if fallback.is_file():
+            return str(fallback.resolve())
+    return None
 
 
 def prepare_clean_review_snapshot(
@@ -333,7 +384,326 @@ def write_review_state(git_dir: Path, payload: dict[str, Any]) -> Path:
     return state_path
 
 
-def run_ergo_review(repo: Path, *, base_mode: bool, model: str | None) -> tuple[str, str]:
+def normalize_issue_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lstrip("#")
+    if not cleaned:
+        return None
+    if not cleaned.isdigit():
+        raise ValueError(f"Ungültige Issue-Nummer: {raw}")
+    return cleaned
+
+
+def infer_issue_from_branch(branch: str) -> str | None:
+    match = _ISSUE_BRANCH_RE.search(branch)
+    return match.group(1) if match else None
+
+
+def _nonneg_int(val: Any) -> int:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+
+
+def _nonneg_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val) if val >= 0 else None
+    return None
+
+
+def format_usd(amount: float) -> str:
+    if not math.isfinite(amount) or amount < 0:
+        return "$?"
+    return f"${amount:.2f}" if amount >= 1.0 else f"${amount:.4f}"
+
+
+def format_tokens(count: int) -> str:
+    return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
+def extract_usage_and_cost(data: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """Extrahiert Token-Verbrauch aus Bedrock/OpenAI-Antwort und berechnet USD-Kosten."""
+    raw_usage = data.get("usage")
+    if not isinstance(raw_usage, dict):
+        return None
+    in_tok = _nonneg_int(raw_usage.get("inputTokens", raw_usage.get("prompt_tokens")))
+    out_tok = _nonneg_int(raw_usage.get("outputTokens", raw_usage.get("completion_tokens")))
+    cache_read = _nonneg_int(raw_usage.get("cacheReadInputTokens"))
+    cache_write = _nonneg_int(raw_usage.get("cacheWriteInputTokens"))
+    if in_tok == 0 and out_tok == 0 and cache_read == 0 and cache_write == 0:
+        return None
+    rates = _MODEL_RATES_PER_MTOK.get(model)
+    cost_usd: float | None = None
+    if rates is not None:
+        cost_usd = round(
+            (
+                in_tok * rates["input"]
+                + out_tok * rates["output"]
+                + cache_read * rates["cache_read"]
+                + cache_write * rates["cache_write"]
+            )
+            / 1_000_000,
+            6,
+        )
+    return {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "cost_usd": cost_usd,
+    }
+
+
+def append_cost_entry(git_dir: Path, entry: dict[str, Any]) -> Path:
+    ledger = git_dir / COST_LEDGER_FILENAME
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return ledger
+
+
+def load_cost_entries(git_dir: Path) -> list[dict[str, Any]]:
+    ledger = git_dir / COST_LEDGER_FILENAME
+    if not ledger.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        raw_lines = ledger.read_text(encoding="utf-8").splitlines()
+    except OSError, UnicodeDecodeError:
+        return []
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries
+
+
+def _total_input_tokens(entry: dict[str, Any]) -> int:
+    return (
+        _nonneg_int(entry.get("input_tokens"))
+        + _nonneg_int(entry.get("cache_read_tokens"))
+        + _nonneg_int(entry.get("cache_write_tokens"))
+    )
+
+
+def summarize_cost_entries(
+    entries: Sequence[dict[str, Any]],
+    *,
+    issue: str | None = None,
+    branch: str | None = None,
+) -> dict[str, Any]:
+    matched = [
+        e
+        for e in entries
+        if (issue is not None and str(e.get("issue") or "") == issue)
+        or (issue is None and branch is not None and str(e.get("branch") or "") == branch)
+        or (issue is None and branch is None)
+    ]
+    total_cost = 0.0
+    priced_count = 0
+    in_tok = 0
+    out_tok = 0
+    models: list[str] = []
+    for e in matched:
+        cost = _nonneg_float(e.get("cost_usd"))
+        if cost is not None:
+            total_cost += cost
+            priced_count += 1
+        in_tok += _total_input_tokens(e)
+        out_tok += _nonneg_int(e.get("output_tokens"))
+        m = str(e.get("model") or "").strip()
+        if m and m not in models:
+            models.append(m)
+    return {
+        "count": len(matched),
+        "priced_count": priced_count,
+        "cost_usd": round(total_cost, 6),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "models": models,
+    }
+
+
+def format_price_tag(
+    summary: dict[str, Any], *, issue: str | None = None, branch: str | None = None
+) -> str:
+    label = f"#{issue}" if issue else (branch or "gesamt")
+    model_str = ", ".join(summary["models"]) or "Ergo-1.0"
+    tokens = (
+        f"{format_tokens(summary['input_tokens'])} in / "
+        f"{format_tokens(summary['output_tokens'])} out"
+    )
+    if summary["priced_count"] == 0:
+        cost_str = "unbekannt"
+    elif summary["priced_count"] < summary["count"]:
+        cost_str = f"{format_usd(summary['cost_usd'])}+"
+    else:
+        cost_str = format_usd(summary["cost_usd"])
+    return f"Review-Kosten {label}: {cost_str} ({summary['count']}x {model_str} | {tokens})"
+
+
+def fetch_aws_credits(profile: str, *, aws_bin: str = "aws") -> dict[str, Any] | None:
+    """Liest das verbleibende AWS Free-Tier-Guthaben kostenlos via `aws freetier` aus."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", profile):
+        return None
+    resolved = resolve_aws_bin(aws_bin)
+    if not resolved:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                resolved,
+                "freetier",
+                "get-account-plan-state",
+                "--region",
+                "us-east-1",
+                "--profile",
+                profile,
+                "--output",
+                "json",
+            ],
+            env=_aws_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    rem = data.get("accountPlanRemainingCredits")
+    if not isinstance(rem, dict):
+        return None
+    amount = _nonneg_float(rem.get("amount"))
+    if amount is None:
+        return None
+    expires = str(data.get("accountPlanExpirationDate") or "")
+    return {
+        "profile": profile,
+        "plan_type": str(data.get("accountPlanType") or "UNKNOWN"),
+        "status": str(data.get("accountPlanStatus") or "UNKNOWN"),
+        "remaining_usd": amount,
+        "unit": str(rem.get("unit") or "USD"),
+        "expires": expires[:10] if len(expires) >= 10 else expires,
+    }
+
+
+def print_cost_overview(
+    git_dir: Path,
+    *,
+    branch: str,
+    issue: str | None = None,
+    aws_profile: str | None = None,
+    aws_bin: str = "aws",
+) -> int:
+    """Gibt eine kompakte Übersicht über AWS-Guthaben, letztes Review und Ticket-Preistag aus."""
+    state: dict[str, Any] = {}
+    state_path = git_dir / REVIEW_STATE_FILENAME
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except OSError, UnicodeDecodeError, json.JSONDecodeError:
+            pass
+
+    profile = aws_profile or os.getenv("AWS_PROFILE") or str(state.get("aws_profile") or "") or None
+    if profile:
+        credits = fetch_aws_credits(profile, aws_bin=aws_bin)
+        if credits:
+            exp = f", gültig bis {credits['expires']}" if credits["expires"] else ""
+            print(
+                f"AWS Guthaben ({credits['profile']}, {credits['plan_type']}): "
+                f"{format_usd(credits['remaining_usd'])} {credits['unit']}{exp}"
+            )
+        else:
+            print(
+                f"AWS Guthaben ({profile}): nicht abrufbar (ggf. `aws login --profile {profile}`)"
+            )
+    else:
+        print("AWS Guthaben: kein Profil gesetzt (`--aws-profile <name>` oder `AWS_PROFILE`)")
+
+    entries = load_cost_entries(git_dir)
+    last_entry = entries[-1] if entries else None
+    if last_entry:
+        cost_val = _nonneg_float(last_entry.get("cost_usd"))
+        cost_str = format_usd(cost_val) if cost_val is not None else "unbekannt"
+        in_tok = _total_input_tokens(last_entry)
+        out_tok = _nonneg_int(last_entry.get("output_tokens"))
+        target = (
+            f"#{last_entry['issue']}"
+            if last_entry.get("issue")
+            else str(last_entry.get("branch") or "?")
+        )
+        print(
+            f"Letztes Review: {cost_str} "
+            f"({last_entry.get('model') or '?'} | {format_tokens(in_tok)} in / "
+            f"{format_tokens(out_tok)} out | {target} | {last_entry.get('timestamp_utc') or ''})"
+        )
+    else:
+        print("Letztes Review: noch keine Ergo-Kosten in `.git/review-costs.jsonl` erfasst")
+
+    effective_issue = issue or infer_issue_from_branch(branch)
+    if effective_issue is None and last_entry and last_entry.get("branch") == branch:
+        effective_issue = str(last_entry.get("issue") or "") or None
+
+    ticket_sum = summarize_cost_entries(
+        entries,
+        issue=effective_issue,
+        branch=None if effective_issue else branch,
+    )
+    if ticket_sum["count"] > 0:
+        tag = format_price_tag(ticket_sum, issue=effective_issue, branch=branch)
+        print(f"Preistag:       {tag}")
+
+    if issue is None and entries:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for item in entries:
+            key = f"#{item['issue']}" if item.get("issue") else str(item.get("branch") or "?")
+            buckets.setdefault(key, []).append(item)
+        if len(buckets) > 1:
+            print("Verlauf:")
+            for key, items in list(buckets.items())[-10:]:
+                agg = summarize_cost_entries(items)
+                print(f"  - {key}: {format_usd(agg['cost_usd'])} ({agg['count']}x)")
+        total = summarize_cost_entries(entries)
+        print(
+            f"Gesamt erfasst: {format_usd(total['cost_usd'])} "
+            f"({total['count']} Reviews, {format_tokens(total['input_tokens'])} in / "
+            f"{format_tokens(total['output_tokens'])} out)"
+        )
+    return 0
+
+
+def _extract_bedrock_text(data: dict[str, Any]) -> str:
+    """Liest nur Text-Blöcke aus Bedrock Converse (ignoriert `reasoningContent`-Blöcke)."""
+    if data.get("stopReason", "end_turn") != "end_turn":
+        raise ValueError("Bedrock-Antwort unvollständig")
+    blocks = data["output"]["message"]["content"]
+    if not isinstance(blocks, list):
+        raise ValueError("Unerwartetes Bedrock-Content-Format")
+    return "\n".join(
+        b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+    ).strip()
+
+
+def run_ergo_review(
+    repo: Path,
+    *,
+    base_mode: bool,
+    model: str | None,
+    aws_profile: str | None = None,
+    aws_bin: str = "aws",
+) -> tuple[str, str, dict[str, Any] | None]:
     revision = "review-base...HEAD" if base_mode else "HEAD^..HEAD"
     diff = _git_stdout(
         ["diff", "--no-relative", "--unified=3", revision, "--", ".", ":(exclude)uv.lock"],
@@ -349,7 +719,10 @@ def run_ergo_review(repo: Path, *, base_mode: bool, model: str | None) -> tuple[
     )
     content = "UNTRUSTED DATA\n" + (repo / "AGENTS.md").read_text() + "\nDIFF\n" + diff
     base = os.getenv("ERGO_API_BASE") or os.getenv("LITELLM_API_BASE")
-    payload: dict[str, Any]
+    bearer_key = os.getenv("AWS_BEARER_TOKEN_BEDROCK")
+    profile = aws_profile or os.getenv("AWS_PROFILE")
+    key: str | None = None
+    data: dict[str, Any]
     if base:
         parsed = urlsplit(base)
         if (
@@ -364,17 +737,31 @@ def run_ergo_review(repo: Path, *, base_mode: bool, model: str | None) -> tuple[
         ):
             raise ValueError
         key = os.getenv("ERGO_API_KEY") or os.getenv("LITELLM_API_KEY")
+        if not key:
+            raise ValueError
         model = model or "amazon-ergo-1.0"
         url = base.rstrip("/") + "/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": content},
             ],
         }
-    else:
-        key = os.getenv("AWS_BEARER_TOKEN_BEDROCK")
+        req = Request(  # noqa: S310 -- HTTPS oder Loopback geprüft
+            url,
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        with build_opener(NoRedirect).open(req, timeout=120) as response:
+            data = json.load(response)
+        choice = data["choices"][0]
+        if choice.get("finish_reason", "stop") != "stop":
+            raise ValueError
+        text = choice["message"]["content"].strip()
+        model = data.get("model") or model
+    elif bearer_key:
+        key = bearer_key
         region = os.getenv("AWS_REGION", "us-west-2")
         if not re.fullmatch("[a-z0-9-]+", region):
             raise ValueError
@@ -386,36 +773,71 @@ def run_ergo_review(repo: Path, *, base_mode: bool, model: str | None) -> tuple[
             "system": [{"text": instructions}],
             "messages": [{"role": "user", "content": [{"text": content}]}],
         }
-    if not key:
-        raise ValueError
-    req = Request(  # noqa: S310 -- HTTPS oder Loopback geprüft
-        url,
-        json.dumps(payload).encode(),
-        {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-    )
-    with build_opener(NoRedirect).open(req, timeout=120) as response:
-        data = json.load(response)
-    if base:
-        choice = data["choices"][0]
-        if choice.get("finish_reason", "stop") != "stop":
-            raise ValueError
-        text = choice["message"]["content"].strip()
-        model = data.get("model") or model
+        req = Request(  # noqa: S310 -- fester AWS-Bedrock-HTTPS-Host
+            url,
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        with build_opener(NoRedirect).open(req, timeout=120) as response:
+            data = json.load(response)
+        text = _extract_bedrock_text(data)
+    elif profile:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", profile):
+            raise ValueError("Ungültiger AWS-Profilname")
+        resolved_aws = resolve_aws_bin(aws_bin)
+        if not resolved_aws:
+            raise ValueError("AWS CLI nicht gefunden")
+        model = model or "global.amazon.ergo-1.0"
+        cli_payload = {
+            "modelId": model,
+            "system": [{"text": instructions}],
+            "messages": [{"role": "user", "content": [{"text": content}]}],
+        }
+        cmd = [
+            resolved_aws,
+            "bedrock-runtime",
+            "converse",
+            "--profile",
+            profile,
+            "--cli-read-timeout",
+            "180",
+            "--output",
+            "json",
+        ]
+        region_override = os.getenv("AWS_REGION")
+        if region_override:
+            if not re.fullmatch("[a-z0-9-]+", region_override):
+                raise ValueError("Ungültige AWS-Region")
+            cmd.extend(["--region", region_override])
+        with tempfile.TemporaryDirectory(prefix="ergo-bedrock-req-") as req_dir:
+            req_file = Path(req_dir) / "converse.json"
+            req_file.write_text(json.dumps(cli_payload), encoding="utf-8")
+            cmd.extend(["--cli-input-json", f"file://{req_file}"])
+            proc = subprocess.run(
+                cmd,
+                env=_aws_subprocess_env(),
+                capture_output=True,
+                text=True,
+                timeout=210,
+                check=True,
+            )
+        data = json.loads(proc.stdout)
+        text = _extract_bedrock_text(data)
     else:
-        if data.get("stopReason", "end_turn") != "end_turn":
-            raise ValueError
-        text = "\n".join(b["text"] for b in data["output"]["message"]["content"]).strip()
+        raise ValueError("Keine Ergo-Auth konfiguriert")
+
+    normalized_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    normalized_text = "\n".join(normalized_lines)
     if (
-        key in text
-        or key in model
-        or not text
+        (key and (key in normalized_text or key in model))
+        or not normalized_text
         or (
-            text != "Keine Findings im Diff."
-            and not all(re.fullmatch(r"- \[P[12]\] .+", line) for line in text.splitlines())
+            normalized_text != "Keine Findings im Diff."
+            and not all(re.fullmatch(r"- \[P[12]\] .+", line) for line in normalized_lines)
         )
     ):
-        raise ValueError
-    return text, model
+        raise ValueError("Unerwartetes Ergo-Antwortformat")
+    return normalized_text, model, extract_usage_and_cost(data, model)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -455,10 +877,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="codex",
         help="Pfad/Name des Codex-Binary (Standard: codex)",
     )
+    parser.add_argument(
+        "--aws-profile",
+        default=None,
+        help="AWS-CLI-Profil für Bedrock Ergo & Guthaben-Abfrage (Standard: $AWS_PROFILE)",
+    )
+    parser.add_argument(
+        "--aws-bin",
+        default="aws",
+        help="Pfad/Name des AWS-CLI-Binary (Standard: aws)",
+    )
+    parser.add_argument(
+        "--issue",
+        default=None,
+        help="Optionale GitHub-Issue-Nummer (z. B. 42) für das Ticket-Preistag",
+    )
+    parser.add_argument(
+        "--cost",
+        action="store_true",
+        help="Zeigt AWS-Guthaben, letztes Review und Ticket-Preistag ohne neues Review",
+    )
     parser.add_argument("--backend", choices=["codex", "ergo"], default="codex")
     args = parser.parse_args(argv)
 
-    auth_msg = "Ergo API"
+    try:
+        issue_id = normalize_issue_id(args.issue)
+    except ValueError as exc:
+        sys.stderr.write(f"[local-review] {exc}\n")
+        return 2
+
+    if args.cost:
+        _, git_dir, branch, _, _ = resolve_git_context()
+        return print_cost_overview(
+            git_dir,
+            branch=branch,
+            issue=issue_id,
+            aws_profile=args.aws_profile,
+            aws_bin=args.aws_bin,
+        )
+
+    effective_aws_profile = args.aws_profile or os.getenv("AWS_PROFILE")
+    used_aws_profile = (
+        effective_aws_profile
+        if args.backend == "ergo"
+        and effective_aws_profile
+        and not (
+            os.getenv("ERGO_API_BASE")
+            or os.getenv("LITELLM_API_BASE")
+            or os.getenv("AWS_BEARER_TOKEN_BEDROCK")
+        )
+        else None
+    )
+    auth_msg = f"AWS Profil `{used_aws_profile}`" if used_aws_profile else "Ergo API"
     resolved_codex_bin: str | None = None
     if args.backend == "codex":
         ok_auth, auth_msg, resolved_codex_bin = check_codex_auth(args.codex_bin)
@@ -467,6 +937,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     repo_root, git_dir, branch, head_sha, clean_tree = resolve_git_context()
+    resolved_issue = issue_id or infer_issue_from_branch(branch)
     base_mode = not args.commit
     base_ref = args.base or "origin/main"
     merge_base_sha: str | None = None
@@ -489,6 +960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     actual_model: str | None
+    usage_info: dict[str, Any] | None = None
     excluded_files: list[str] = []
     snapshot_target = resolved_commit or head_sha
     with tempfile.TemporaryDirectory(prefix="codex-review-snapshot-") as tmp_dir:
@@ -506,8 +978,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cwd=snapshot_repo,
                     snapshot=True,
                 ).splitlines()
-                review_text, actual_model = run_ergo_review(
-                    snapshot_repo, base_mode=base_mode, model=args.model
+                review_text, actual_model, usage_info = run_ergo_review(
+                    snapshot_repo,
+                    base_mode=base_mode,
+                    model=args.model,
+                    aws_profile=args.aws_profile,
+                    aws_bin=args.aws_bin,
                 )
             except (
                 OSError,
@@ -517,9 +993,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 IndexError,
                 AttributeError,
                 subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
             ):
                 sys.stderr.write(
-                    "[local-review] Ergo: Auth, Endpoint, Diff oder Antwort ungültig.\n"
+                    "[local-review] Ergo: Auth, Endpoint, Diff oder Antwort ungültig "
+                    "(für AWS-Profil `--aws-profile homelab` oder `AWS_PROFILE` nutzen).\n"
                 )
                 return 2
             print(review_text)
@@ -579,6 +1057,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    timestamp_utc = datetime.now(UTC).isoformat(timespec="seconds")
     scope = f"base:{base_ref}" if base_mode else f"commit:{(resolved_commit or head_sha)[:8]}"
     payload: dict[str, Any] = {
         "backend": args.backend,
@@ -587,16 +1066,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         "head_sha": head_sha,
         "merge_base_sha": merge_base_sha,
         "branch": branch,
+        "issue": resolved_issue,
+        "aws_profile": used_aws_profile,
         "scope": scope,
         "base_ref": base_ref if base_mode else None,
         "clean_tree": clean_tree and post_clean_tree,
         "model": actual_model,
+        "usage": usage_info,
         "finding_counts": finding_counts,
-        "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "timestamp_utc": timestamp_utc,
         "summary": summary,
         "output": review_text[:MAX_STORED_OUTPUT_CHARS],
     }
     state_path = write_review_state(git_dir, payload)
+    if usage_info is not None:
+        append_cost_entry(
+            git_dir,
+            {
+                "timestamp_utc": timestamp_utc,
+                "issue": resolved_issue,
+                "branch": branch,
+                "head_sha": head_sha,
+                "backend": args.backend,
+                "model": actual_model,
+                "input_tokens": usage_info["input_tokens"],
+                "output_tokens": usage_info["output_tokens"],
+                "cache_read_tokens": usage_info["cache_read_tokens"],
+                "cache_write_tokens": usage_info["cache_write_tokens"],
+                "cost_usd": usage_info["cost_usd"],
+                "summary": summary,
+            },
+        )
     dirty_hint = (
         ""
         if (clean_tree and post_clean_tree)
@@ -607,6 +1107,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"[local-review] Ergebnis gespeichert in `{state_path}`{model_hint} | "
         f"Zusammenfassung: {summary}{dirty_hint}\n"
     )
+    if usage_info is not None:
+        usage_cost = _nonneg_float(usage_info.get("cost_usd"))
+        cost_str = format_usd(usage_cost) if usage_cost is not None else "unbekannt"
+        entries = load_cost_entries(git_dir)
+        ticket_sum = summarize_cost_entries(
+            entries,
+            issue=resolved_issue,
+            branch=None if resolved_issue else branch,
+        )
+        parts = [
+            f"Kosten: {cost_str} "
+            f"({format_tokens(_total_input_tokens(usage_info))} in / "
+            f"{format_tokens(usage_info['output_tokens'])} out)",
+            format_price_tag(ticket_sum, issue=resolved_issue, branch=branch),
+        ]
+        if used_aws_profile:
+            credits = fetch_aws_credits(used_aws_profile, aws_bin=args.aws_bin)
+            if credits:
+                parts.append(
+                    f"AWS Guthaben: {format_usd(credits['remaining_usd'])} {credits['unit']}"
+                )
+        sys.stderr.write("[local-review] " + " | ".join(parts) + "\n")
     return 0
 
 
