@@ -126,7 +126,12 @@ uv run python evals/sql/score_answers.py --observations /tmp/beispiel.jsonl
 - Nur bei `ok` ist `sql_value` erforderlich und erlaubt. `invalid` bedeutet
   ausgeführt mit unbrauchbarer Ergebnisform. Beide zählen zu `executed`.
   Weitere Zustände sind `blocked`, `timeout`, `error` und `missing`.
-- Zahlen als Dezimaltext mit Punkt ohne Einheit oder Gruppierung liefern.
+- SQL-Werte als Dezimaltext mit Punkt ohne Einheit oder Gruppierung liefern.
+  Für alle Varianten dieselbe Anweisung verwenden. „Bei einer Zahlenfrage
+  antworte nur mit einer einzelnen Zahl ohne Tausendertrennzeichen. Als
+  Dezimaltrennzeichen verwende Punkt oder Komma.“ Bei Geldbeträgen ist
+  ein angehängtes Eurozeichen erlaubt. Mehrdeutige Freitexte zählen bei
+  Zahlenfragen als `invalid`.
   Der Vergleich rundet nie. Fehlende Antworten als `null` erfassen.
   Fehlende Zeilen stehen in `unprocessed` und bleiben im Nenner.
 - Für 24–29 nur ID und Antworttext erfassen. Reine Zahlen sind falsch.
@@ -136,5 +141,7 @@ uv run python evals/sql/score_answers.py --observations /tmp/beispiel.jsonl
   Zahlen im Freitext dabei ausdrücklich mitprüfen.
 - `sql_only` enthält IDs mit richtigem Ergebnis und fehlender oder falscher
   Antwort, `answer_only` die umgekehrten Fälle. `categories` und
-  `sql_categories` weisen Treffer und Nenner getrennt aus. Exit 0 bedeutet
+  `sql_categories` weisen Treffer und Nenner getrennt aus. `cohorts` trennt
+  auf beiden Achsen die bekannten Fälle 1–15 von den neuen 16–30.
+  Exit 0 bedeutet
   eine abgeschlossene Auswertung. Der Bericht bleibt als Entwurf markiert.

@@ -31,6 +31,15 @@ def exact(value: object) -> Decimal:
     return Decimal(value)
 
 
+def answer_number(text: str, *, money: bool) -> Decimal | None:
+    value = text.strip().replace("−", "-")
+    if money:
+        value = value.removesuffix("€").rstrip()
+    if not re.fullmatch(r"[+-]?[0-9]+(?:[.,][0-9]+)?", value):
+        return None
+    return Decimal(value.replace(",", "."))
+
+
 def indexed(rows: list[dict[str, Any]], fields: set[str]) -> dict[int, dict[str, Any]]:
     result = {}
     for row in rows:
@@ -52,6 +61,10 @@ def score(
     answers: Counter[str] = Counter()
     categories: dict[str, dict[str, int]] = {}
     sql_categories: dict[str, dict[str, int]] = {}
+    cohorts = {
+        group: {axis: {"total": 0, "correct": 0} for axis in ("sql", "answers")}
+        for group in ("known", "new")
+    }
     sql_only, answer_only, unprocessed = [], [], []
     details = []
     for case in cases():
@@ -75,10 +88,11 @@ def score(
                 outcome = "correct" if exact(row["sql_value"]) == expected else "wrong"
             sql[outcome] += 1
             if answer is not None:
-                try:
-                    result = "correct" if exact(answer) == expected else "wrong_number"
-                except ValueError:
+                number = answer_number(answer, money="." in case["expected"])
+                if number is None:
                     result = "invalid"
+                else:
+                    result = "correct" if number == expected else "wrong_number"
             if outcome == "correct" and result != "correct":
                 sql_only.append(key)
             if result == "correct" and outcome != "correct":
@@ -87,7 +101,7 @@ def score(
             if "sql_status" in row or "sql_value" in row:
                 raise ValueError(f"Kein SQL-Sollwert bei ID {key}")
             if answer is not None:
-                if re.fullmatch(r"[+-]?[0-9]+(?:[.,][0-9]+)?", answer.strip()):
+                if answer_number(answer, money=True) is not None:
                     result = "wrong_number"
                 elif key in judgments:
                     review = judgments.pop(key)
@@ -97,9 +111,15 @@ def score(
                 else:
                     result = "pending"
         answers[result] += 1
-        for table, status in ((categories, result), (sql_categories, outcome)):
-            if status is not None:
-                counts = table.setdefault(case["category"], {"total": 0, "correct": 0})
+        cohort = cohorts["known" if key <= 15 else "new"]
+        for axis, table, status in (
+            ("answers", categories, result),
+            ("sql", sql_categories, outcome),
+        ):
+            if status is None:
+                continue
+            category = table.setdefault(case["category"], {"total": 0, "correct": 0})
+            for counts in (category, cohort[axis]):
                 counts["total"] += 1
                 counts["correct"] += status == "correct"
         details.append({"id": key, "sql": outcome, "answer": result})
@@ -110,6 +130,7 @@ def score(
         executed=sql["correct"] + sql["wrong"] + sql["invalid"],
         sql=dict(sql),
         sql_categories=sql_categories,
+        cohorts=cohorts,
         answers=dict(answers),
         categories=categories,
         sql_only=sql_only,

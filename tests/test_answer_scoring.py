@@ -113,3 +113,22 @@ def test_invalid_result_shape_is_an_execution_and_bad_answer_is_local() -> None:
     assert report["answers"] == dict(invalid=1, wrong_number=1, correct=1, missing=27)
     assert report["sql_categories"]["bestand"] == {"total": 7, "correct": 1}
     assert "rueckfrage" not in report["sql_categories"]
+
+
+def test_german_amounts_and_independent_cohorts() -> None:
+    report = scorer.score(
+        [
+            {"id": 1, "answer": "1 €"},
+            {"id": 3, "sql_status": "ok", "sql_value": "156", "answer": "156,00 €"},
+            {"id": 4, "answer": "150,00 € oder 100 €"},
+            {"id": 17, "answer": "−150,00\u00a0€"},
+            {"id": 18, "answer": "0,01 €"},
+            {"id": 26, "answer": "17,10 €"},
+            {"id": 30, "sql_status": "ok", "sql_value": "54.74", "answer": "54,75"},
+        ]
+    )
+    assert report["answers"] == dict(correct=3, wrong_number=2, invalid=2, missing=23)
+    assert report["cohorts"] == {
+        "known": {"sql": {"correct": 1, "total": 15}, "answers": {"correct": 1, "total": 15}},
+        "new": {"sql": {"correct": 0, "total": 9}, "answers": {"correct": 2, "total": 15}},
+    }
