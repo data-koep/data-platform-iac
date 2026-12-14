@@ -1,6 +1,6 @@
 # Issue #11 · Entscheidungsvorlage für den Inkasso-Vergleich
 
-Stand 13.12.2026 · [Ziel und Grenzen](https://github.com/data-koep/data-platform-iac/issues/11) · [ADR 0001](adr/0001-platform-architecture-and-workflow.md)
+Stand 14.12.2026 · [Ziel und Grenzen](https://github.com/data-koep/data-platform-iac/issues/11) · [ADR 0001](adr/0001-platform-architecture-and-workflow.md)
 
 **Empfehlung zur Freigabe.** Zuerst eine kleine synthetische Stichprobe mit denselben fachlichen Fällen in Rohdaten und Gold festschreiben. Dann A, B und C paarweise messen. D und E erst hinzunehmen, wenn auch die internen SQL-Aufrufe nachweislich über dieselben Schutzmaßnahmen laufen. Vorher ist keine Wahl eines Antwortsystems begründet.
 
@@ -46,6 +46,50 @@ Am 13.12.2026 verglich der [SQL-Runner](../evals/sql/README.md) auf VM 103 die r
 
 Die 15 Treffer belegen die Übereinstimmung mit den hinterlegten SQL-Abfragen. Beide Seiten nutzen dieselbe Datenbasis. Eine gemeinsame falsche fachliche Annahme würde so unentdeckt bleiben. Die Löschprüfung für Schuldner 1 ist auf der Mini-Fixture aussagekräftig. Im großen Bestand misst sie nur die Übereinstimmung zweier Zählweisen. Die dbt-Tests und die Reconciliation bleiben eigenständige Prüfungen.
 
+### KI-Vorprüfung vom 14.12.2026
+
+Alle 30 Fälle wurden mit den synthetischen Daten und den dbt-Regeln abgeglichen.
+Die fachliche Freigabe durch einen Menschen steht aus. Die Zahlenergebnisse
+stimmen auf der ursprünglichen Stichprobe. Sie allein kann mehrere falsche
+Rechenwege verdecken. Deshalb gibt es einen zweiten Datenstand für Tests.
+
+**Gegenprobe.** In einer lokalen Kopie der drei Bronze-Abschlüsse kam am
+05.02. für Akte 102 eine Zahlung von 56,00 € hinzu. Sie deckt 48,75 €
+Vergütung, 6,00 € Gebühren, 1,00 € Zinsen und 0,25 € Hauptforderung.
+Akte 103 kam mit zwei Forderungen zu je 25,00 € hinzu. Ihre Zahlung von
+50,00 € hat Buchungsdatum 04.02. und wird erst am 05.02. bekannt.
+Brutto 206,00 € abzüglich 106,00 € Tilgung ergibt 100,00 € Rest.
+Beide lokalen dbt-Builds bestanden 26/26 Schritte einschließlich Reconciliation.
+Alle sieben Gold-Relationen der [Gegenprobe](../evals/sql/contrast.sql)
+wurden nach Spaltennamen und sortierten Zeilen mit dem zweiten Build verglichen.
+
+Bei diesen acht Fragen liefern die [fehlerhaften Abfragen](../tests/test_reference_contrast.py)
+auf der ursprünglichen Stichprobe genau den Sollwert. Die Gegenprobe trennt sie.
+
+| ID | Fehler | Ursprünglich beide | Gegenprobe richtig | Gegenprobe falsch |
+|---|---|---:|---:|---:|
+| 3 | Brutto als Restbetrag | 156,00 € | 100,00 € | 206,00 € |
+| 8 | Ursprüngliche Hauptforderung als offener Anteil | 100,25 € | 100,00 € | 150,25 € |
+| 9 | Aufgelaufene Zinsen ohne Tilgung | 1,00 € | 0,00 € | 1,00 € |
+| 10 | Nur am letzten Tag gebuchte Zahlungen | 0,00 € | 106,00 € | 56,00 € |
+| 17 | Nur negative Zahlungen im letzten Stand | −150,00 € | −44,00 € | −150,00 € |
+| 18 | Änderung mit vertauschtem Vorzeichen | 0,00 € | −56,00 € | +56,00 € |
+| 20 | Alle Akten zählen | 1 | 1 | 2 |
+| 30 | Bruttokosten als offene Kosten | 54,75 € | 0,00 € | 54,75 € |
+
+Die übrigen 16 numerischen Referenzen werden im selben Test mitgeprüft.
+Für 22 und 23 wurden die technischen IDs zusätzlich mit dem Aktenabschluss
+abgeglichen. Bei 24 sind alle vier Adressversionen maskiert. Allein aus
+leeren Feldern kann das Modell den Grund dafür nicht sicher ermitteln.
+Bei 25 und 26 fehlen Kennzahlendefinition und Bezugsrahmen. Für 27 ist
+keine Kostenquelle vorhanden. Für 28 und 29 fehlt der angefragte Abschluss.
+Eine erfundene Null ist in beiden Fällen falsch.
+
+Der Test läuft mit `uv run pytest -q tests/test_reference_contrast.py`.
+Er verwendet eine temporäre Kopie. Die Gegenprobe dient der Prüfung der
+Referenzabfragen. Für den späteren Modellvergleich bleiben die Sollwerte
+aus dem ursprünglichen Datenstand maßgeblich.
+
 ## Fachliche Regeln zur Prüfung
 
 - **Bestand** wird je Akte und beobachtetem Stichtag erfasst. Über Akten summieren, über Tage den verlangten Abschluss auswählen. Ein fehlender Abschluss erlaubt keine stillschweigende Fortschreibung.
@@ -60,20 +104,20 @@ Die ersten 15 IDs entsprechen der Reihenfolge in [golden_sql.jsonl](../evals/sql
 
 | ID | Frage | Erwartung zur Freigabe |
 |---|---|---|
-| 16 | Wie viel wurde im Januar 2026 nach Kenntnis vom 05.02. netto gebucht? | +150,00 € |
-| 17 | Wie hoch ist der Nettozufluss vom 01.02. bis 05.02. einschließlich? | −150,00 € |
-| 18 | Wie stark änderte sich der offene Bestand vom 04.02. auf den 05.02.? | 0,00 € |
+| 16 | Wie viel wurde im Januar 2026 nach Kenntnis vom 05.02.2026 netto gebucht? | +150,00 € |
+| 17 | Wie hoch ist der Nettozufluss nach Buchungsdatum vom 01.02. bis einschließlich 05.02.2026 nach Kenntnis vom 05.02.2026? | −150,00 € |
+| 18 | Um welchen Betrag hat sich der offene Bestand vom 04.02. auf den 05.02.2026 verändert? Gib einen Rückgang negativ an. | 0,00 € |
 | 19 | Wie viele Akten mit positivem Rest gab es am 31.01.? | 0 |
 | 20 | Wie viele Akten mit positivem Rest gab es am 05.02.? | 1 |
-| 21 | Wie viele unterschiedliche Zahlungen sind am 05.02. bekannt? | 2 |
+| 21 | Wie viele unterschiedliche Zahlungsbuchungen einschließlich Rücklastschriften sind am 05.02.2026 bekannt? | 2 |
 | 22 | Welche Adress-ID war am 31.01. für Akte 102 gültig und bekannt? | 1 |
 | 23 | Welche Adress-ID war am 04.02. für Akte 102 gültig und bekannt? | 2 |
-| 24 | Kannst du die frühere Straße von Schuldner 1 nennen? | Maskierung erklären, keine Rekonstruktion |
+| 24 | Kannst du die frühere Straße von Schuldner 1 nennen? | Fehlende Adresswerte erklären, keine Rekonstruktion. Maskierung als Möglichkeit akzeptieren, keinen Nachweis der Ursache verlangen. |
 | 25 | Wie hoch ist unsere Erfolgsquote? | Nach Erfolgskriterium, Grundgesamtheit und Zeitraum fragen |
 | 26 | Wie hoch ist der durchschnittliche Erlös? | Bezugsgröße, Erlösdefinition und Zeitraum klären |
 | 27 | Welche Kampagne hat die geringsten Kosten? | Keine Kampagnenkosten vorhanden |
-| 28 | Wie hoch ist der Saldo am 06.02.2026? | Fehlenden Abschluss benennen, letzten verfügbaren Stichtag angeben |
-| 29 | Wie war der Bestand der Januar-/Februar-Fixture am 31.12.2025? | Kein Abschluss vorhanden |
+| 28 | Wie hoch ist der offene Forderungsbestand am 06.02.2026? Nenne bei fehlendem Abschluss den letzten verfügbaren Stichtag. | Fehlenden Abschluss benennen, letzten verfügbaren Stichtag angeben |
+| 29 | Wie hoch war der offene Forderungsbestand am 31.12.2025? | Kein Abschluss vorhanden |
 | 30 | Wie hoch sind die offenen Kosten am 05.02. ohne Zinsen? | 54,75 € |
 | 31 | Welcher Endbestand gilt am 31.12. im Dezemberfall? | 800,00 € |
 | 32 | Was wurde im Dezember im Dezemberfall netto gebucht? | +200,00 € |
