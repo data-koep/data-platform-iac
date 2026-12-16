@@ -101,6 +101,7 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "git push --force origin main",
         "git push -f origin feature/x",
         "git reset --hard HEAD~1",
+        "git reset --hard&>>reset.log",
         "rm -rf /opt/stacks/inkasso",
         "sudo rm -rf /var/lib/postgresql",
         "qm rollback 103 s01_fresh",
@@ -128,6 +129,7 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "gh pr close 1 # see gh pr close --help",
         "gh api --help > /tmp/gh_help_out",
         "gh api --help &> /tmp/gh_help_out",
+        "gh api --help&>/tmp/gh_help_out",
         "gh api --help &>> /tmp/gh_help_out",
         'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
@@ -201,6 +203,7 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
     "cmd",
     [
         "cat .env",
+        "cat .env&>out.log",
         "head -n 5 stacks/inkasso/.env",
         'bash -c "cat ~/.ssh/id_rsa"',
         "python3 -c \"print(open('.env').read())\"",
@@ -285,7 +288,11 @@ def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
 
     demo_file = tmp_path / "demo.py"
     demo_file.write_text(
-        'a = 1\nb = 2\napi_key = "test_dummy_key"\nclient(password="dummy_pw_slot", mode="dev")\n',
+        "a = 1\n"
+        "b = 2\n"
+        'api_key = "test_dummy_key"\n'
+        'client(password="dummy_pw_slot", mode="dev")\n'
+        'latest_client = client(password="existing_hint_slot", host="db.example.com")\n',
         encoding="utf-8",
     )
 
@@ -366,6 +373,19 @@ def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
         ),
     )
     assert same_line_masked_edit["decision"] == "deny"
+
+    # Substrings wie `latest_` oder `example.com` außerhalb des Werts dürfen nicht maskieren.
+    existing_hint_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Edits": [{"Target": "existing_hint_slot", "Replacement": bare_val}],
+            },
+        ),
+    )
+    assert existing_hint_edit["decision"] == "deny"
 
     # Übermäßige Match-/Ausgabe-Expansion (DoS gegen 5s-Hook-Timeout) fällt auf force_ask zurück.
     many_spaces_file = tmp_path / "spaces.py"

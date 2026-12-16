@@ -32,11 +32,12 @@ _CODEX_CONFIG_PATH_RE = re.compile(r"(?:^|/)\.codex(?:/|$)", re.IGNORECASE)
 _INLINE_PATH_CANDIDATE_RE = re.compile(
     r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|\.config/gh/[A-Za-z0-9_.-]+|\.codex/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
 )
-_EXTRA_PLACEHOLDER_HINTS = (
-    "test_",
+_COMMENT_OPT_OUTS = (
     "# secret-fixture",
     "# noqa: secret",
 )
+_VALUE_PLACEHOLDER_HINTS = ("test_", *sp.PLACEHOLDER_HINTS)
+_HEADER_ONLY_RULES = frozenset({"private_key_header", "gcp_service_account_key"})
 _SCANNER_TEST_EXEMPT_SUFFIXES = ("tests/test_agent_hooks.py",)
 
 _SSH_VALUE_OPTS = frozenset(
@@ -197,7 +198,12 @@ def _split_shell_segments(command: str) -> list[str]:
             if ch in "&|":
                 prev = buf[-1] if buf else ""
                 nxt = command[i + 1] if i + 1 < n else ""
-                if ch == "&" and (prev == ">" or nxt == ">"):
+                if ch == "&" and nxt == ">":
+                    op = "&>>" if (i + 2 < n and command[i + 2] == ">") else "&>"
+                    buf.append(f" {op} ")
+                    i += len(op)
+                    continue
+                if ch == "&" and prev == ">":
                     buf.append(ch)
                     i += 1
                     continue
@@ -416,14 +422,25 @@ def _is_exempt_scanner_test_file(path_str: str) -> bool:
 def _scan_write_content(text: str, path_str: str) -> list[str]:
     if _is_exempt_scanner_test_file(path_str):
         return []
-    filtered_lines: list[str] = []
-    for line in text.splitlines():
+    norm_fn = _norm_path(path_str)
+    findings: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
         low = line.lower()
-        if any(hint in low for hint in _EXTRA_PLACEHOLDER_HINTS):
-            filtered_lines.append("")
-        else:
-            filtered_lines.append(line)
-    return sp.scan_text_for_secrets("\n".join(filtered_lines), filename=_norm_path(path_str))
+        if any(opt in low for opt in _COMMENT_OPT_OUTS):
+            continue
+        for rule_name, pattern in sp.SECRET_PATTERNS:
+            for match in pattern.finditer(line):
+                val_low = (match.group(1) if match.lastindex else match.group(0)).lower()
+                if any(hint in val_low for hint in _VALUE_PLACEHOLDER_HINTS):
+                    continue
+                if rule_name in _HEADER_ONLY_RULES and any(
+                    hint in low for hint in sp.PLACEHOLDER_HINTS
+                ):
+                    continue
+                loc = f"{norm_fn}:{line_no}" if norm_fn else f"line {line_no}"
+                findings.append(f"{rule_name} ({loc})")
+                break
+    return findings
 
 
 _WRITE_CONTENT_KEYS = ("Content", "CodeContent", "content")
@@ -433,7 +450,6 @@ _EDIT_CHUNKS_KEYS = ("Edits", "edits", "ReplacementChunks", "replacementChunks")
 _MAX_CONTEXT_FILE_BYTES = 2_000_000
 _MAX_SIMULATED_MATCHES = 1_000
 _MAX_SIMULATED_BYTES = 2_000_000
-_ALL_PLACEHOLDER_HINTS = (*_EXTRA_PLACEHOLDER_HINTS, *sp.PLACEHOLDER_HINTS)
 
 
 def _extract_path_arg(args: dict[str, Any]) -> str | None:
@@ -528,12 +544,6 @@ def _resolve_target_file(target: str, data: dict[str, Any]) -> Path:
     return Path.cwd() / raw
 
 
-def _introduces_placeholder_hint(orig_slice: str, repl: str) -> bool:
-    orig_low = orig_slice.lower()
-    repl_low = repl.lower()
-    return any(h in repl_low and h not in orig_low for h in _ALL_PLACEHOLDER_HINTS)
-
-
 def _simulate_edit_changed_lines(
     resolved_file: Path, pairs: list[tuple[str, str]]
 ) -> tuple[str | None, str | None]:
@@ -585,14 +595,11 @@ def _simulate_edit_changed_lines(
     non_overlapping: list[tuple[int, int, str]] = []
     cursor = 0
     combined_delta = 0
-    has_new_hint = False
     for s_start, s_end, repl in spans:
         if s_start < cursor:
             continue
         non_overlapping.append((s_start, s_end, repl))
         combined_delta += len(repl) - (s_end - s_start)
-        if _introduces_placeholder_hint(norm_orig[s_start:s_end], repl):
-            has_new_hint = True
         cursor = s_end
 
     if len(norm_orig) + combined_delta > _MAX_SIMULATED_BYTES:
@@ -607,21 +614,6 @@ def _simulate_edit_changed_lines(
         cursor = s_end
     parts.append(norm_orig[cursor:])
     candidates.append("".join(parts))
-
-    if has_new_hint:
-        unmasked: list[str] = []
-        cursor = 0
-        for s_start, s_end, repl in non_overlapping:
-            if _introduces_placeholder_hint(norm_orig[s_start:s_end], repl):
-                continue
-            unmasked.append(norm_orig[cursor:s_start])
-            unmasked.append(repl)
-            cursor = s_end
-        unmasked.append(norm_orig[cursor:])
-        unmasked_str = "".join(unmasked)
-        if len(unmasked_str) > _MAX_SIMULATED_BYTES:
-            return None, None
-        candidates.append(unmasked_str)
 
     orig_lines = set(norm_orig.splitlines())
     seen_changed: set[str] = set()

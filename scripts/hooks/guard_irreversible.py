@@ -129,7 +129,12 @@ def _split_shell_segments(command: str) -> list[str]:
             if ch in "&|":
                 prev = buf[-1] if buf else ""
                 nxt = command[i + 1] if i + 1 < n else ""
-                if ch == "&" and (prev == ">" or nxt == ">"):
+                if ch == "&" and nxt == ">":
+                    op = "&>>" if (i + 2 < n and command[i + 2] == ">") else "&>"
+                    buf.append(f" {op} ")
+                    i += len(op)
+                    continue
+                if ch == "&" and prev == ">":
                     buf.append(ch)
                     i += 1
                     continue
