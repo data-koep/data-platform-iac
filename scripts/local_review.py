@@ -119,6 +119,12 @@ def resolve_git_context(*, cwd: Path | None = None) -> tuple[Path, Path, str, st
     return repo_root, git_dir, branch, head_sha, clean_tree
 
 
+def resolve_git_common_dir(repo_root: Path) -> Path:
+    """Ermittelt das geteilte Git-Common-Dir (über alle Worktrees hinweg)."""
+    raw = Path(_git_stdout(["rev-parse", "--git-common-dir"], cwd=repo_root))
+    return raw if raw.is_absolute() else (repo_root / raw).resolve()
+
+
 def resolve_codex_bin(codex_bin: str = "codex") -> str | None:
     """Löst `--codex-bin` vor Verzeichniswechsel einmalig auf einen absoluten Pfad auf."""
     candidate = Path(codex_bin)
@@ -604,6 +610,7 @@ def print_cost_overview(
     issue: str | None = None,
     aws_profile: str | None = None,
     aws_bin: str = "aws",
+    cost_dir: Path | None = None,
 ) -> int:
     """Gibt eine kompakte Übersicht über AWS-Guthaben, letztes Review und Ticket-Preistag aus."""
     state: dict[str, Any] = {}
@@ -632,7 +639,7 @@ def print_cost_overview(
     else:
         print("AWS Guthaben: kein Profil gesetzt (`--aws-profile <name>` oder `AWS_PROFILE`)")
 
-    entries = load_cost_entries(git_dir)
+    entries = load_cost_entries(cost_dir or git_dir)
     last_entry = entries[-1] if entries else None
     if last_entry:
         cost_val = _nonneg_float(last_entry.get("cost_usd"))
@@ -907,13 +914,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.cost:
-        _, git_dir, branch, _, _ = resolve_git_context()
+        repo_root, git_dir, branch, _, _ = resolve_git_context()
         return print_cost_overview(
             git_dir,
             branch=branch,
             issue=issue_id,
             aws_profile=args.aws_profile,
             aws_bin=args.aws_bin,
+            cost_dir=resolve_git_common_dir(repo_root),
         )
 
     effective_aws_profile = args.aws_profile or os.getenv("AWS_PROFILE")
@@ -937,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     repo_root, git_dir, branch, head_sha, clean_tree = resolve_git_context()
+    cost_dir = resolve_git_common_dir(repo_root)
     resolved_issue = issue_id or infer_issue_from_branch(branch)
     base_mode = not args.commit
     base_ref = args.base or "origin/main"
@@ -1081,7 +1090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state_path = write_review_state(git_dir, payload)
     if usage_info is not None:
         append_cost_entry(
-            git_dir,
+            cost_dir,
             {
                 "timestamp_utc": timestamp_utc,
                 "issue": resolved_issue,
@@ -1110,7 +1119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if usage_info is not None:
         usage_cost = _nonneg_float(usage_info.get("cost_usd"))
         cost_str = format_usd(usage_cost) if usage_cost is not None else "unbekannt"
-        entries = load_cost_entries(git_dir)
+        entries = load_cost_entries(cost_dir)
         ticket_sum = summarize_cost_entries(
             entries,
             issue=resolved_issue,

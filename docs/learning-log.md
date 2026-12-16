@@ -1,12 +1,11 @@
 # Learning Log – Data Platform & KI-Harness
 
-Kurze Meilenstein-Reflexionen (5–8 Zeilen pro abgeschlossenem Issue oder gezielter Harness-Änderung). Maschinenlesbare Kennzahlen stehen ergänzend in [harness-log.csv](./harness-log.csv).
+Knappe Reflexionen nach abgeschlossenem Issue (Stufe 2) oder bei einem echten Gotcha / einer Harness-Regeländerung. Keine Pflicht-Einträge pro PR, keine manuelle Metrik-CSV (Git-Historie liegt im `git log`, Review-Kosten in `.git/review-costs.jsonl`).
 
 ## Format
-- **Datum / Issue / Risikoklasse**
-- **Data-Engineering- / Plattform-Erkenntnis:** Was hat funktioniert, wo lag der Fallstrick?
-- **KI-Harness-Beobachtung:** Welche Regel, welcher Hook oder welches Gate hat geholfen bzw. gestört?
-- **Nächste Hypothese (max. 1 Änderung gleichzeitig):** Was testen wir als Nächstes?
+- **Datum – Issue / Thema**
+- **Befund / Gotcha:** Was hat überrascht oder geklemmt (konkret mit Zahl/Fehler)?
+- **Konsequenz:** Welche Regel, welcher Test oder welcher Guard verhindert das künftig?
 
 ---
 
@@ -55,21 +54,23 @@ Kurze Meilenstein-Reflexionen (5–8 Zeilen pro abgeschlossenem Issue oder gezie
 - **KI-Harness-Beobachtung:** Ohne expliziten Runden-Deckel und Systemmaßstab optimiert ein mehrstufiges Cross-Model-Review auf hypothetische Multi-Tenant-/Fremd-Service-Kantenfälle und erzeugt Guard-/Test-Bloat. Mit Pre-Review-Hygiene (vollständiger Issue-Body + Binary-Smoke-Test vor Runde 1), dem harten 3-Runden-Severity-Trichter (`P1`/`P2` → `P1`/reale Betriebs-`P2` → nur noch nachgewiesene `P1`) und der Regel **Homelab-Maßstab** in [AGENTS.md](../AGENTS.md) bleiben Findings streng auf reale VM-103-Risiken begrenzt.
 - **Nächste Hypothese:** In Issue #5 (DuckDB-/Parquet-Export & dbt) konvergiert jeder PR mit höchstens 2–3 lokalen Review-Runden bei deutlich weniger Guard-/Test-Churn.
 
-## 2026-12-08 – Review PR #31
+## 2026-12-08 – Issue #5 (Gold-Modell) / PR #31
+- **Befund / Gotcha:** Reine Struktur-Tests reichen für historische Aktensalden, SCD2-Intervalle und Stornos nicht; Fehler in Salden oder Vorgängerketten müssen deterministisch gegen beschädigte Mini-Fixtures abgefangen werden.
+- **Konsequenz:** Die Gold-Abnahme läuft direkt im PostgreSQL-18-CI-Job (inkl. doppeltem Tagesbau für Idempotenz und drei gezielten DQ-Negativtests).
 
-Die Gold-Abnahme läuft bereits im PostgreSQL-18-CI-Job dieser Scheibe. Sie baut dieselben Tagesstände zweimal und prüft die drei Datenqualitätsregeln mit gezielt beschädigten Mini-Fixtures. Das Storno wird an den historischen Salden geprüft.
+## 2026-12-11 – Issue #5 (Live-Abnahme auf VM 103) / PR #33 & PR #34
+- **Befund / Gotcha:** Erst der 768-MB-Lauf am GB-Bestand zeigte einen DuckDB-Cursorfehler nach realem Spill (`1,22 GB` Spill), den Mini-Fixtures ohne Spill nicht auslösten.
+- **Konsequenz:** Temp-Verzeichnis in `dbt/profiles.yml` vor dem ersten Spill konfiguriert und über eine lokale 8-MB-Spill-Regression in CI abgesichert (danach `0,00 €` Differenz auf VM 103).
 
-## 2026-12-11 – Issue #5, Live-Abnahme auf VM 103
-
-- **Risikoklasse:** HIGH für den dbt-Profilfix in PR #33.
-- **KI-Harness-Beobachtung:** Erst der 768-MB-Lauf am GB-Bestand zeigte den Cursorfehler nach realem Spill. Eine lokale 8-MB-Regression reproduzierte ihn. Nach dem Fix lief derselbe VM-Test mit 0,00 € Differenz und 1.219.923.968 Bytes beobachtetem dbt-Spill durch.
-- **Nächste Hypothese:** Die kleine Cursor-Regression erkennt eine erneute Fehlkonfiguration des Spill-Verzeichnisses bereits in CI.
-
-## 2026-12-11 – Lokale Workflow-Prüfungen
-
-Das Gate bindet die Evidenz an HEAD, Merge-Base und einen sauberen Arbeitsbaum. Ein roter Lauf entfernt den alten Nachweis. Ergo wurde mit simulierten API-Antworten geprüft. Der Live-Vergleich mit Codex steht aus.
+## 2026-12-11 – Lokales Gate, Issue-Abruf & Ergo-Anbindung / PR #35
+- **Befund / Gotcha:** Ohne bindende lokale Evidenz gingen Gate-Stand und PR-Body auseinander; gemockte Ergo-Tests deckten echte Bedrock-Antwortformate noch nicht ab.
+- **Konsequenz:** `scripts/gate.sh` bindet Evidenz hart an HEAD, Merge-Base und sauberen Arbeitsbaum (roter Lauf löscht alten Nachweis) und speist `pr_link.py` direkt.
 
 ## 2026-12-13 – Harness-Änderung: Ergo-Bedrock-Profil, Kosten-Tracking & Ticket-Preistag (`CRITICAL`)
 - **Plattform- & Betriebs-Erkenntnis:** Der erste echte Live-Aufruf gegen Amazon Bedrock (`global.amazon.ergo-1.0` in `eu-north-1` über `aws login`-Profil `homelab`) deckte sofort drei Lücken der rein gemockten Ergo-Anbindung auf: (1) `ergo-1.0` liefert vor dem Textblock einen `reasoningContent`-Block (ohne `"text"`-Key), was vorher auf `KeyError` lief; (2) Bedrock legt Prompts automatisch im `cacheWriteInputTokens`-Bucket ab, weshalb reine `inputTokens`-Anzeigen verzerrt waren; (3) ohne `--cli-read-timeout 180` greift bei längeren Diffs das 60-s-CLI-Timeout mit automatischem Retry und doppelter Abrechnung.
 - **KI-Harness-Beobachtung:** Über `aws bedrock-runtime converse` (ohne neue Python-Dependencies), lokales Kosten-Ledger (`.git/review-costs.jsonl`), kostenlose Guthaben-Abfrage (`aws freetier get-account-plan-state`) und `--cost` / `pr_link.py` lassen sich Einzel- und Ticket-Kosten direkt als Preistag am PR/Issue dokumentieren. Hinweis aus dem Live-Lauf: Ergo 1.0 meldete Python-3.14-PEP-758 (`except A, B:`) noch als P1-False-Positive.
 - **Nächste Hypothese:** Durch das direkte Preistag pro Ticket/PR bleiben Review-Kosten bei mehrstufigen Cross-Model-Reviews transparent und im Free-Tier-Budget planbar.
+
+## 2026-12-14 – Worktree-Modus & Log-Bereinigung
+- **Befund / Gotcha:** Das PR-Nudging in `risk_gate.py`/`pr_link.py` erzeugte vor dem Merge systematisch veraltete `pending`/`in-review`-Zeilen und Pre-Squash-SHAs in `docs/harness-log.csv` (bei 0 Auswertungen); parallel dazu verloren Worktrees ihr `review-costs.jsonl` beim Aufräumen und `run-playbook.sh` fand `.env`/`.venv` nicht im verknüpften Worktree.
+- **Konsequenz:** `docs/harness-log.csv` samt PR-Nudging abgeschafft, `learning-log.md` auf 2 Punkte (*Befund/Gotcha* + *Konsequenz*) gekürzt, Worktree-Modus in `AGENTS.md` verankert und `review-costs.jsonl` (`--git-common-dir`), `run-playbook.sh` sowie `pre-commit` worktree-fest gemacht.

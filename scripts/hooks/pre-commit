@@ -59,10 +59,23 @@ def _unstaged_modified() -> set[str]:
     return {p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p}
 
 
+def _worktree_root() -> Path:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip())
+    return _REPO_ROOT
+
+
 def _find_tool_cmd(tool_name: str) -> list[str] | None:
-    venv_bin = _REPO_ROOT / ".venv" / "bin" / tool_name
-    if venv_bin.is_file():
-        return [str(venv_bin)]
+    for root in (_worktree_root(), _REPO_ROOT):
+        venv_bin = root / ".venv" / "bin" / tool_name
+        if venv_bin.is_file():
+            return [str(venv_bin)]
     uv_bin = shutil.which("uv") or (
         str(Path.home() / ".local" / "bin" / "uv")
         if (Path.home() / ".local" / "bin" / "uv").is_file()
@@ -168,8 +181,10 @@ def _check_yaml_files(yaml_files: list[str], errors: list[str]) -> None:
     existing = [p for p in yaml_files if os.path.isfile(p)]
     if not existing:
         return
+    wt_cfg = _worktree_root() / ".yamllint.yml"
+    yaml_cfg = wt_cfg if wt_cfg.is_file() else (_REPO_ROOT / ".yamllint.yml")
     proc = subprocess.run(
-        [*yamllint_cmd, "-c", str(_REPO_ROOT / ".yamllint.yml"), *existing],
+        [*yamllint_cmd, "-c", str(yaml_cfg), *existing],
         capture_output=True,
         text=True,
         check=False,

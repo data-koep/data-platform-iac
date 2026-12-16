@@ -629,3 +629,54 @@ def test_ergo_aws_profile_cost_overview_and_ticket_price_tag(
         [{"issue": "99", "model": "custom-model", "input_tokens": 500, "output_tokens": 100}]
     )
     assert "unbekannt" in lr.format_price_tag(unpriced, issue="99")
+
+
+def test_worktree_isolates_review_state_and_shares_cost_ledger(
+    feature_repo: Path, tmp_path: Path
+) -> None:
+    wt_dir = tmp_path / "wt-parallel"
+    _git(feature_repo, "worktree", "add", "-b", "feat/issue-77-wt", str(wt_dir), "origin/main")
+    (wt_dir / "wt_note.py").write_text("X = 1\n", encoding="utf-8")
+    _git(wt_dir, "add", "wt_note.py")
+    _git(wt_dir, "commit", "-qm", "worktree change")
+
+    wt_root, wt_git_dir, wt_branch, wt_head, wt_clean = lr.resolve_git_context(cwd=wt_dir)
+    common_dir = lr.resolve_git_common_dir(wt_root)
+    assert wt_clean is True
+    assert wt_branch == "feat/issue-77-wt"
+    assert common_dir == (feature_repo / ".git").resolve()
+    assert wt_git_dir != common_dir
+
+    # Kosten-Ledger liegt im gemeinsamen .git, Review-State isoliert im Worktree-git-dir
+    lr.append_cost_entry(
+        common_dir,
+        {"issue": "77", "branch": "feat/issue-77-other", "cost_usd": 0.01},
+    )
+    lr.append_cost_entry(
+        common_dir,
+        {"issue": "77", "branch": wt_branch, "cost_usd": 0.015},
+    )
+    merge_base = _git(wt_dir, "merge-base", "origin/main", "HEAD")
+    lr.write_review_state(
+        wt_git_dir,
+        {
+            "backend": "ergo",
+            "tool": "ergo-api",
+            "head_sha": wt_head,
+            "merge_base_sha": merge_base,
+            "branch": wt_branch,
+            "issue": "77",
+            "scope": "base:origin/main",
+            "base_ref": "origin/main",
+            "clean_tree": True,
+            "model": "global.amazon.ergo-1.0",
+            "usage": {"cost_usd": 0.015, "input_tokens": 1000, "output_tokens": 200},
+            "summary": "Keine Findings",
+        },
+    )
+
+    assert not (feature_repo / ".git" / lr.REVIEW_STATE_FILENAME).exists()
+    line, note = pl._try_load_repo_local_review("main", issue="77", cwd=str(wt_dir))
+    assert note is None
+    assert line is not None
+    assert "`$0.0150`, Ticket #77 `$0.0250` (2x)" in line

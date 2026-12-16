@@ -24,7 +24,6 @@ _GITHUB_REMOTE_RE = re.compile(
 )
 
 
-_LEARNING_LOG_FILES: frozenset[str] = frozenset({"docs/learning-log.md", "docs/harness-log.csv"})
 _LOCAL_REVIEW_STATE_FILE = "local-review.json"
 _REVIEW_COST_LEDGER_FILE = "review-costs.jsonl"
 _CLOSING_DIRECTIVE_RE = re.compile(
@@ -58,12 +57,6 @@ def parse_github_repo(remote_url: str) -> str:
     if not match:
         raise ValueError(f"Konnte kein GitHub-Repo aus Remote-URL erkennen: {remote_url}")
     return match.group(1)
-
-
-def learning_logs_updated(changed_files: Sequence[str]) -> bool:
-    """Prüft deterministisch, ob sowohl learning-log.md als auch harness-log.csv im Diff liegen."""
-    normalized = {rg.normalize_path(p) for p in changed_files}
-    return _LEARNING_LOG_FILES.issubset(normalized)
 
 
 def neutralize_issue_closing_keywords(text: str) -> str:
@@ -155,6 +148,7 @@ def load_local_review_evidence(
     base_branch: str,
     expected_merge_base: str | None = None,
     issue: str | None = None,
+    cost_dir: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """Lädt ein aktuelles, sauberes lokales Review aus `.git/local-review.json`."""
     state_path = git_dir / _LOCAL_REVIEW_STATE_FILE
@@ -213,7 +207,7 @@ def load_local_review_evidence(
 
     model = neutralize_issue_closing_keywords(str(data.get("model") or "").strip())
     model_part = f", `{model}`" if model else ""
-    cost_part = _format_review_cost_part(git_dir, data, issue=issue)
+    cost_part = _format_review_cost_part(cost_dir or git_dir, data, issue=issue)
     label = (
         "Ergo-1.0"
         if data.get("backend") == "ergo" or data.get("tool") == "ergo-api"
@@ -306,6 +300,23 @@ def _try_load_repo_local_review(
     if not git_dir.is_absolute():
         git_dir = (base_dir / git_dir).resolve()
 
+    common_dir = git_dir
+    try:
+        raw_common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if raw_common:
+            parsed_common = Path(raw_common)
+            if not parsed_common.is_absolute():
+                parsed_common = (base_dir / parsed_common).resolve()
+            common_dir = parsed_common
+    except OSError, subprocess.CalledProcessError:
+        pass
+
     if not (git_dir / ("gate-evidence.json" if gate else _LOCAL_REVIEW_STATE_FILE)).is_file():
         return None, None
 
@@ -340,6 +351,7 @@ def _try_load_repo_local_review(
         base_branch=base_branch,
         expected_merge_base=merge_base,
         issue=issue,
+        cost_dir=common_dir,
     )
 
 
@@ -351,7 +363,6 @@ def build_pr_body(
     risk_level: rg.RiskLevel,
     verification: str,
     gate_evidence: str | None = None,
-    learning_logged: bool = False,
     closes: bool = False,
     cross_model_review: str | None = None,
 ) -> str:
@@ -360,13 +371,6 @@ def build_pr_body(
         issue_line = f"{issue_keyword} #{issue}"
     else:
         issue_line = "<!-- Refs #... -->"
-    log_box = (
-        "- [x] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und `docs/harness-log.csv` "
-        "(im Diff enthalten)\n"
-        if learning_logged
-        else "- [ ] Bei Issue-Abschluss: Eintrag in `docs/learning-log.md` und "
-        "`docs/harness-log.csv` (noch nicht im Diff)\n"
-    )
     review_line = (
         neutralize_issue_closing_keywords(cross_model_review.strip())
         if cross_model_review and cross_model_review.strip()
@@ -392,7 +396,6 @@ def build_pr_body(
         "## Checkliste\n\n"
         "- [x] PR bleibt kompakt und entspricht den Non-Goals des Issues\n"
         "- [x] Keine unbegründeten `# noqa`, `# type: ignore` oder `@pytest.mark.skip`\n"
-        f"{log_box}"
     )
 
 
@@ -486,7 +489,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary=args.summary,
         risk_level=risk_level,
         verification=args.verification,
-        learning_logged=learning_logs_updated(changed),
         closes=args.closes,
         cross_model_review=cross_model_review,
     )

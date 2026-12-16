@@ -6,12 +6,11 @@ Prüft automatisch:
 3. Korrektes Verhalten und Negativtests für scripts/ci/risk_gate.py.
 4. Container-Hardening-Policy für alle *compose*.yml Dateien (inkl. Negativtests).
 5. GitHub-Actions-Supply-Chain-Hygiene (40-Hex-Commit-SHA-Pinning, explizite permissions).
-6. Konsistentes Schema in docs/harness-log.csv und CODEOWNERS.
+6. CODEOWNERS-Integrität.
 """
 
 from __future__ import annotations
 
-import csv
 import io
 import os
 import re
@@ -33,21 +32,6 @@ _SHA_PIN_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 _NOQA_BARE_OR_UNJUSTIFIED_RE = re.compile(r"#\s*noqa(?![:\s]+[A-Z0-9,\s]+--\s+\S)")
 _TYPE_IGNORE_UNJUSTIFIED_RE = re.compile(r"#\s*type:\s*ignore(?!\[[^\]]+\]\s*--\s+\S)")
 _PYTEST_SKIP_RE = re.compile(r"(?:@pytest\.mark\.skip\b|pytest\.skip\s*\()")
-
-_EXPECTED_HARNESS_COLUMNS = [
-    "date",
-    "issue",
-    "pr",
-    "risk_level",
-    "category",
-    "mode",
-    "model",
-    "harness_sha",
-    "gate_catches",
-    "human_interventions",
-    "outcome",
-    "note",
-]
 
 
 # ---------------- 1. Doku-Link-Integrität (Stale Docs Guard) ---------------- #
@@ -327,17 +311,7 @@ def test_github_workflows_pin_actions_to_full_commit_sha() -> None:
                 )
 
 
-def test_harness_log_csv_schema_and_codeowners_valid() -> None:
-    csv_path = REPO_ROOT / "docs" / "harness-log.csv"
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.reader(fh))
-    assert rows, "docs/harness-log.csv darf nicht leer sein"
-    assert rows[0] == _EXPECTED_HARNESS_COLUMNS
-    for idx, row in enumerate(rows[1:], start=2):
-        assert len(row) == len(_EXPECTED_HARNESS_COLUMNS), (
-            f"docs/harness-log.csv Zeile {idx}: falsche Spaltenzahl"
-        )
-
+def test_codeowners_valid() -> None:
     codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
     assert "@data-koep" in codeowners
 

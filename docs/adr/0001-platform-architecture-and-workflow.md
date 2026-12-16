@@ -31,7 +31,7 @@ Leitprinzip: **Probabilistic Generation → Independent Verification → Determi
 
 ### 4. Arbeitsteilung & Empirisches Lernen
 - **DE-Kern:** Datenmodell, dbt-SQL und Fach-Invarianten baut der Mensch standardmäßig selbst (KI = Sparring/Review). Bei bewussten Abkürzungen liefert die KI zwingend vorab eine **ausführliche Entscheidungsvorlage** (Grain, Invarianten, Edge Cases, Alternativen, Testfälle) zur Freigabe.
-- **Lern- & Harness-Tracking:** Maschinenlesbare Metriken pro Issue in [docs/harness-log.csv](../harness-log.csv) (DuckDB-auswertbar) und kurze Meilenstein-Reflexionen in [docs/learning-log.md](../learning-log.md). Ein reproduzierbarer Mini-Benchmark (`evals/`) wird erst angelegt, sobald 3–5 echte DE-Bausteine stehen.
+- **Learning Log:** Knappe Gotcha-/Konsequenz-Reflexionen nach abgeschlossenem Issue (Stufe 2) oder echter Harness-Änderung in [docs/learning-log.md](../learning-log.md); maschinelle Metriken kommen on-demand aus `git log` bzw. `.git/review-costs.jsonl` statt aus einer manuell gepflegten CSV. Ein reproduzierbarer Mini-Benchmark (`evals/`) wird erst angelegt, sobald 3–5 echte DE-Bausteine stehen.
 
 ## Considered Options (bewusst verworfen)
 - **Zwei getrennte Repos (Infra vs. DE):** Zu hoher Sync-/CI-Overhead für 1 Person; Berechtigungstrennung geschieht über lokale Credentials (`0600` `.env`, kein GitHub-Write-Token für den Agenten) und Pfad-Risikoklassen statt Repo-Splits.
