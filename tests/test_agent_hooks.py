@@ -80,6 +80,7 @@ def test_hooks_json_references_existing_executable_scripts() -> None:
         "gh issue list",
         "gh pr view 1",
         "gh auth login --help",
+        "gh auth token --help",
         "gh pr merge --help",
         "codex login status",
         "codex review --base origin/main",
@@ -126,6 +127,8 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "gh api repos/data-koep/data-platform-iac/issues/1/labels -- --help",
         "gh pr close 1 # see gh pr close --help",
         "gh api --help > /tmp/gh_help_out",
+        "gh api --help &> /tmp/gh_help_out",
+        "gh api --help &>> /tmp/gh_help_out",
         'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
 )
@@ -157,6 +160,11 @@ def test_h2_allows_non_sensitive_reads_and_placeholder_writes() -> None:
 
     env_example_ok = _run_hook(H2_SCRIPT, _tool_payload("read_file", {"Path": ".env.example"}))
     assert env_example_ok["decision"] == "allow"
+
+    gh_help_ok = _run_hook(
+        H2_SCRIPT, _tool_payload("run_command", {"CommandLine": "gh auth token --help"})
+    )
+    assert gh_help_ok["decision"] == "allow"
 
     placeholder_write = _run_hook(
         H2_SCRIPT,
@@ -204,6 +212,8 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
         "cat ~/.codex/auth.json",
         "python3 -c \"print(open('/home/dko/.codex/auth.json').read())\"",
         "gh auth token",
+        "gh auth token # --help",
+        "gh auth token --help &> /tmp/gh_tok_out",
         'bash -c "gh auth token"',
     ],
 )
@@ -274,7 +284,10 @@ def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
     assert env_multi["decision"] == "force_ask"
 
     demo_file = tmp_path / "demo.py"
-    demo_file.write_text('a = 1\nb = 2\napi_key = "test_dummy_key"\n', encoding="utf-8")
+    demo_file.write_text(
+        'a = 1\nb = 2\napi_key = "test_dummy_key"\nclient(password="dummy_pw_slot", mode="dev")\n',
+        encoding="utf-8",
+    )
 
     secret_val = "token = " + '"' + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2" + '"'
     # Chunk 1 enthält absichtlich einen Placeholder-Hint ohne Newline, darf Chunk 2 nicht maskieren.
@@ -337,6 +350,37 @@ def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
         },
     )
     assert partial_assignment_edit["decision"] == "deny"
+
+    # Zweiter Edit auf derselben Zeile mit `test_`-Hint darf das Secret-Assignment nicht maskieren.
+    same_line_masked_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Edits": [
+                    {"Target": "dummy_pw_slot", "Replacement": bare_val},
+                    {"Target": 'mode="dev"', "Replacement": 'mode="test_mode"'},
+                ],
+            },
+        ),
+    )
+    assert same_line_masked_edit["decision"] == "deny"
+
+    # Übermäßige Match-/Ausgabe-Expansion (DoS gegen 5s-Hook-Timeout) fällt auf force_ask zurück.
+    many_spaces_file = tmp_path / "spaces.py"
+    many_spaces_file.write_text("x " * 1500 + "\n", encoding="utf-8")
+    oversized_sim = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(many_spaces_file),
+                "Edits": [{"Target": " ", "Replacement": "y" * 2048}],
+            },
+        ),
+    )
+    assert oversized_sim["decision"] == "force_ask"
 
     # Fehlt die Zieldatei (Kontext nicht prüfbar), fällt edit_file sicher auf force_ask zurück.
     missing_context_edit = _run_hook(

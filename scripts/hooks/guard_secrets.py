@@ -196,7 +196,8 @@ def _split_shell_segments(command: str) -> list[str]:
                 continue
             if ch in "&|":
                 prev = buf[-1] if buf else ""
-                if ch == "&" and prev == ">":
+                nxt = command[i + 1] if i + 1 < n else ""
+                if ch == "&" and (prev == ">" or nxt == ">"):
                     buf.append(ch)
                     i += 1
                     continue
@@ -333,6 +334,12 @@ def _inspect_run_command(command: str, depth: int = 0) -> str | None:
                     return hit
 
         if cmd0 == "gh":
+            if not any(ch in segment for ch in "#<>$`") and tokens[1:] == [
+                "auth",
+                "token",
+                "--help",
+            ]:
+                continue
             non_flag = [t for t in tokens[1:] if not t.startswith("-")]
             if len(non_flag) >= 2 and non_flag[0] == "auth" and non_flag[1] == "token":
                 return "Auslesen des GitHub-CLI-Tokens (`gh auth token`)"
@@ -424,6 +431,9 @@ _EDIT_REPLACEMENT_KEYS = ("Replacement", "ReplacementContent", "replacement")
 _EDIT_TARGET_KEYS = ("Target", "TargetContent", "target", "old_string")
 _EDIT_CHUNKS_KEYS = ("Edits", "edits", "ReplacementChunks", "replacementChunks")
 _MAX_CONTEXT_FILE_BYTES = 2_000_000
+_MAX_SIMULATED_MATCHES = 1_000
+_MAX_SIMULATED_BYTES = 2_000_000
+_ALL_PLACEHOLDER_HINTS = (*_EXTRA_PLACEHOLDER_HINTS, *sp.PLACEHOLDER_HINTS)
 
 
 def _extract_path_arg(args: dict[str, Any]) -> str | None:
@@ -518,10 +528,16 @@ def _resolve_target_file(target: str, data: dict[str, Any]) -> Path:
     return Path.cwd() / raw
 
 
+def _introduces_placeholder_hint(orig_slice: str, repl: str) -> bool:
+    orig_low = orig_slice.lower()
+    repl_low = repl.lower()
+    return any(h in repl_low and h not in orig_low for h in _ALL_PLACEHOLDER_HINTS)
+
+
 def _simulate_edit_changed_lines(
     resolved_file: Path, pairs: list[tuple[str, str]]
 ) -> tuple[str | None, str | None]:
-    """Liefert `(changed_lines_text, symlink_sensitive_reason)`; `(None, None)` wenn unlesbar."""
+    """Liefert `(changed_lines_text, symlink_sensitive_reason)`; `(None, None)` bei Fehler/Limit."""
     try:
         real_path = resolved_file.resolve(strict=True)
         sens = _sensitive_path_reason(str(real_path))
@@ -535,7 +551,8 @@ def _simulate_edit_changed_lines(
         return None, None
 
     spans: list[tuple[int, int, str]] = []
-    extra_candidates: list[str] = []
+    single_blocks: list[str] = []
+    single_bytes = 0
     for raw_t, raw_r in pairs:
         t = raw_t.replace("\r\n", "\n")
         r = raw_r.replace("\r\n", "\n")
@@ -546,38 +563,73 @@ def _simulate_edit_changed_lines(
             idx = norm_orig.find(t, start)
             if idx == -1:
                 break
-            spans.append((idx, idx + len(t), r))
-            start = idx + len(t)
+            end = idx + len(t)
+            spans.append((idx, end, r))
+            if len(spans) > _MAX_SIMULATED_MATCHES:
+                return None, None
+            line_start = norm_orig.rfind("\n", 0, idx) + 1
+            line_end = norm_orig.find("\n", end)
+            if line_end == -1:
+                line_end = len(norm_orig)
+            proj_block = (line_end - line_start) - (end - idx) + len(r)
+            single_bytes += proj_block
+            if single_bytes > _MAX_SIMULATED_BYTES:
+                return None, None
+            single_blocks.append(norm_orig[line_start:idx] + r + norm_orig[end:line_end])
+            start = end
 
     if not spans:
         return "", None
 
     spans.sort(key=lambda s: (s[0], s[1]))
-    parts: list[str] = []
+    non_overlapping: list[tuple[int, int, str]] = []
     cursor = 0
-    had_overlap = False
+    combined_delta = 0
+    has_new_hint = False
     for s_start, s_end, repl in spans:
         if s_start < cursor:
-            had_overlap = True
             continue
+        non_overlapping.append((s_start, s_end, repl))
+        combined_delta += len(repl) - (s_end - s_start)
+        if _introduces_placeholder_hint(norm_orig[s_start:s_end], repl):
+            has_new_hint = True
+        cursor = s_end
+
+    if len(norm_orig) + combined_delta > _MAX_SIMULATED_BYTES:
+        return None, None
+
+    candidates: list[str] = list(single_blocks)
+    parts: list[str] = []
+    cursor = 0
+    for s_start, s_end, repl in non_overlapping:
         parts.append(norm_orig[cursor:s_start])
         parts.append(repl)
         cursor = s_end
     parts.append(norm_orig[cursor:])
-    extra_candidates.append("".join(parts))
+    candidates.append("".join(parts))
 
-    if had_overlap:
-        for raw_t, raw_r in pairs:
-            t = raw_t.replace("\r\n", "\n")
-            r = raw_r.replace("\r\n", "\n")
-            if t and t in norm_orig:
-                extra_candidates.append(norm_orig.replace(t, r))
+    if has_new_hint:
+        unmasked: list[str] = []
+        cursor = 0
+        for s_start, s_end, repl in non_overlapping:
+            if _introduces_placeholder_hint(norm_orig[s_start:s_end], repl):
+                continue
+            unmasked.append(norm_orig[cursor:s_start])
+            unmasked.append(repl)
+            cursor = s_end
+        unmasked.append(norm_orig[cursor:])
+        unmasked_str = "".join(unmasked)
+        if len(unmasked_str) > _MAX_SIMULATED_BYTES:
+            return None, None
+        candidates.append(unmasked_str)
 
     orig_lines = set(norm_orig.splitlines())
+    seen_changed: set[str] = set()
     changed: list[str] = []
-    for cand in extra_candidates:
+    for cand in candidates:
         for line in cand.splitlines():
-            if line not in orig_lines:
+            if line not in orig_lines and line not in seen_changed:
+                seen_changed.add(line)
                 changed.append(line)
     return "\n".join(changed), None
 
