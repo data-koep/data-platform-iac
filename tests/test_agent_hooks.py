@@ -79,6 +79,8 @@ def test_hooks_json_references_existing_executable_scripts() -> None:
         "gh auth status",
         "gh issue list",
         "gh pr view 1",
+        "gh auth login --help",
+        "gh pr merge --help",
         "codex login status",
         "codex review --base origin/main",
     ],
@@ -118,6 +120,10 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "gh label create verified:critical --force",
         "gh repo edit --visibility private",
         "gh secret set DEMO",
+        "gh auth login -h github.com",
+        "gh pr edit 1 --add-label verified:critical --help",
+        "gh pr edit 1 -b --help",
+        "gh api repos/data-koep/data-platform-iac/issues/1/labels -- --help",
         'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
 )
@@ -232,3 +238,74 @@ def test_h2_denies_secret_writes_into_repo_files(label: str, secret_content: str
 def test_h2_fails_safe_on_malformed_payload() -> None:
     res = _run_hook(H2_SCRIPT, "not-json")
     assert res["decision"] == "force_ask"
+
+
+def test_h2_handles_multi_edit_file_payloads() -> None:
+    clean_multi = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": "floorplan/arch.drawio",
+                "Edits": [
+                    {"Target": "old-1", "Replacement": "new-1"},
+                    {"Target": "old-2", "Replacement": ""},
+                ],
+            },
+        ),
+    )
+    assert clean_multi["decision"] == "allow"
+
+    env_multi = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": "stacks/inkasso/.env",
+                "Edits": [{"Target": "A=1", "Replacement": "A=2"}],
+            },
+        ),
+    )
+    assert env_multi["decision"] == "force_ask"
+
+    secret_val = "token = " + '"' + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2" + '"'
+    # Chunk 1 enthält absichtlich einen Placeholder-Hint ohne Newline, darf Chunk 2 nicht maskieren.
+    secret_in_second_chunk = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": "scripts/demo.py",
+                "Edits": [
+                    {"Target": "a", "Replacement": "# test_hint"},
+                    {"Target": "b", "Replacement": secret_val},
+                ],
+            },
+        ),
+    )
+    assert secret_in_second_chunk["decision"] == "deny"
+
+    mixed_top_and_edits = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": "scripts/demo.py",
+                "Replacement": "harmless = True",
+                "Edits": [{"Target": "b", "Replacement": secret_val}],
+            },
+        ),
+    )
+    assert mixed_top_and_edits["decision"] == "deny"
+
+    for bad_edits in (
+        [],
+        "not-a-list",
+        [{"Target": "only-target"}],
+        [{"Target": "a", "Replacement": "ok"}, {"Target": "b", "Replacement": 123}],
+    ):
+        bad_res = _run_hook(
+            H2_SCRIPT,
+            _tool_payload("edit_file", {"Path": "scripts/demo.py", "Edits": bad_edits}),
+        )
+        assert bad_res["decision"] == "force_ask", f"Erwartet force_ask für Edits={bad_edits!r}"

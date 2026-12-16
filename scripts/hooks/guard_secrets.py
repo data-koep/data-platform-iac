@@ -2,7 +2,7 @@
 """Antigravity PreToolUse Hook H2: Guard für sensible Dateien (.env, ~/.ssh/*, GCP-Keys) & Secrets.
 
 Vertrag:
-- `decision` ist Pflichtfeld (leeres `{}` triggert Fail-Closed-`deny`).
+- `decision` ist Pflichtfeld (Workspace-Hooks laufen bei leerem/ungültigem Output Fail-Open).
 - Unauffällige Aufrufe -> `{"decision": "allow"}` (Exit 0).
 - Zugriff auf `.env`, `~/.ssh/*` oder Cloud-Keyfiles -> `force_ask`.
 - Schreiben erkannter Secrets in Repo-Dateien -> `deny`.
@@ -418,12 +418,57 @@ def _scan_write_content(text: str, path_str: str) -> list[str]:
     return sp.scan_text_for_secrets("\n".join(filtered_lines), filename=_norm_path(path_str))
 
 
+_WRITE_CONTENT_KEYS = ("Content", "CodeContent", "content")
+_EDIT_REPLACEMENT_KEYS = ("Replacement", "ReplacementContent", "replacement")
+_EDIT_CHUNKS_KEYS = ("Edits", "edits", "ReplacementChunks", "replacementChunks")
+
+
 def _extract_path_arg(args: dict[str, Any]) -> str | None:
     for key in ("Path", "AbsolutePath", "TargetFile", "path", "file_path"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return val
     return None
+
+
+def _extract_string_fields(
+    mapping: dict[str, Any], keys: tuple[str, ...]
+) -> tuple[bool, list[str]]:
+    found: list[str] = []
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        val = mapping[key]
+        if not isinstance(val, str):
+            return False, []
+        found.append(val)
+    return True, found
+
+
+def _extract_write_texts(tool_name: str, args: dict[str, Any]) -> list[str] | None:
+    if tool_name == "write_file":
+        ok, texts = _extract_string_fields(args, _WRITE_CONTENT_KEYS)
+        return texts if (ok and texts) else None
+
+    ok, texts = _extract_string_fields(args, _EDIT_REPLACEMENT_KEYS)
+    if not ok:
+        return None
+
+    for chunk_key in _EDIT_CHUNKS_KEYS:
+        if chunk_key not in args or args[chunk_key] is None:
+            continue
+        raw_chunks = args[chunk_key]
+        if not isinstance(raw_chunks, list) or not raw_chunks:
+            return None
+        for item in raw_chunks:
+            if not isinstance(item, dict):
+                return None
+            item_ok, item_texts = _extract_string_fields(item, _EDIT_REPLACEMENT_KEYS)
+            if not item_ok or not item_texts:
+                return None
+            texts.extend(item_texts)
+
+    return texts or None
 
 
 def main() -> None:
@@ -487,18 +532,8 @@ def main() -> None:
             if target is None:
                 _fail_safe(f"Dateipfad fehlt in {tool_name}-Argumenten")
                 return
-            text_keys = (
-                ("Content", "CodeContent", "content")
-                if tool_name == "write_file"
-                else ("Replacement", "ReplacementContent", "replacement")
-            )
-            text: str | None = None
-            for k in text_keys:
-                if k in args:
-                    if isinstance(args[k], str):
-                        text = args[k]
-                    break
-            if text is None:
+            texts = _extract_write_texts(tool_name, args)
+            if texts is None:
                 _fail_safe(f"Inhaltsfeld fehlt in {tool_name}-Argumenten")
                 return
 
@@ -515,7 +550,9 @@ def main() -> None:
                 )
                 return
 
-            hits = _scan_write_content(text, target)
+            hits: list[str] = []
+            for chunk in texts:
+                hits.extend(_scan_write_content(chunk, target))
             if hits:
                 _emit(
                     {

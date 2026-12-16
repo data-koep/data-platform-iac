@@ -2,7 +2,7 @@
 """Antigravity PreToolUse Hook H1: Guard gegen irreversible / destruktive Shell-Kommandos.
 
 Vertrag:
-- `decision` ist Pflichtfeld (leeres `{}` triggert Fail-Closed-`deny`).
+- `decision` ist Pflichtfeld (Workspace-Hooks laufen bei leerem/ungültigem Output Fail-Open).
 - Unauffällige Kommandos -> `{"decision": "allow"}` (Exit 0).
 - Destruktive / irreversible Kommandos -> `{"decision": "force_ask", "reason": "..."}` (Exit 0).
 - Parser-/Payload-Fehler -> Fail-Safe `force_ask` (Exit 0).
@@ -351,6 +351,10 @@ _GH_BLOCKED_SUBCMDS: dict[str, frozenset[str]] = {
 
 def _check_gh(tokens: list[str]) -> str | None:
     """Schützt GitHub-Governance (PR-Labels, Merges, Rulesets, Secrets) vor stillem Agent-Bypass."""
+    rest = tokens[1:]
+    # Reines `--help` ohne weitere Flags/`--` (Hinweis: `-h` ist bei `gh auth` `--hostname`!).
+    if "--help" in rest and all(not t.startswith("-") or t == "--help" for t in rest):
+        return None
     pos_args: list[str] = []
     i = 1
     while i < len(tokens):
