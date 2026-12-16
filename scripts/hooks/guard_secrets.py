@@ -2,7 +2,7 @@
 """Antigravity PreToolUse Hook H2: Guard für sensible Dateien (.env, ~/.ssh/*, GCP-Keys) & Secrets.
 
 Vertrag:
-- `decision` ist Pflichtfeld (leeres `{}` triggert Fail-Closed-`deny`).
+- `decision` ist Pflichtfeld (Workspace-Hooks laufen bei leerem/ungültigem Output Fail-Open).
 - Unauffällige Aufrufe -> `{"decision": "allow"}` (Exit 0).
 - Zugriff auf `.env`, `~/.ssh/*` oder Cloud-Keyfiles -> `force_ask`.
 - Schreiben erkannter Secrets in Repo-Dateien -> `deny`.
@@ -15,6 +15,7 @@ import json
 import posixpath
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,11 +32,12 @@ _CODEX_CONFIG_PATH_RE = re.compile(r"(?:^|/)\.codex(?:/|$)", re.IGNORECASE)
 _INLINE_PATH_CANDIDATE_RE = re.compile(
     r"""(?:^|[\s'"(=<:,])([~./A-Za-z0-9_-]*(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh/[A-Za-z0-9_.-]+|\.config/gh/[A-Za-z0-9_.-]+|\.codex/[A-Za-z0-9_.-]+|service[-_]?account[^/\s'"]*\.json))"""
 )
-_EXTRA_PLACEHOLDER_HINTS = (
-    "test_",
+_COMMENT_OPT_OUTS = (
     "# secret-fixture",
     "# noqa: secret",
 )
+_VALUE_PLACEHOLDER_HINTS = ("test_", *sp.PLACEHOLDER_HINTS)
+_HEADER_ONLY_RULES = frozenset({"private_key_header", "gcp_service_account_key"})
 _SCANNER_TEST_EXEMPT_SUFFIXES = ("tests/test_agent_hooks.py",)
 
 _SSH_VALUE_OPTS = frozenset(
@@ -195,6 +197,12 @@ def _split_shell_segments(command: str) -> list[str]:
                 continue
             if ch in "&|":
                 prev = buf[-1] if buf else ""
+                nxt = command[i + 1] if i + 1 < n else ""
+                if ch == "&" and nxt == ">":
+                    op = "&>>" if (i + 2 < n and command[i + 2] == ">") else "&>"
+                    buf.append(f" {op} ")
+                    i += len(op)
+                    continue
                 if ch == "&" and prev == ">":
                     buf.append(ch)
                     i += 1
@@ -332,6 +340,12 @@ def _inspect_run_command(command: str, depth: int = 0) -> str | None:
                     return hit
 
         if cmd0 == "gh":
+            if not any(ch in segment for ch in "#<>$`") and tokens[1:] == [
+                "auth",
+                "token",
+                "--help",
+            ]:
+                continue
             non_flag = [t for t in tokens[1:] if not t.startswith("-")]
             if len(non_flag) >= 2 and non_flag[0] == "auth" and non_flag[1] == "token":
                 return "Auslesen des GitHub-CLI-Tokens (`gh auth token`)"
@@ -408,14 +422,34 @@ def _is_exempt_scanner_test_file(path_str: str) -> bool:
 def _scan_write_content(text: str, path_str: str) -> list[str]:
     if _is_exempt_scanner_test_file(path_str):
         return []
-    filtered_lines: list[str] = []
-    for line in text.splitlines():
+    norm_fn = _norm_path(path_str)
+    findings: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
         low = line.lower()
-        if any(hint in low for hint in _EXTRA_PLACEHOLDER_HINTS):
-            filtered_lines.append("")
-        else:
-            filtered_lines.append(line)
-    return sp.scan_text_for_secrets("\n".join(filtered_lines), filename=_norm_path(path_str))
+        if any(opt in low for opt in _COMMENT_OPT_OUTS):
+            continue
+        for rule_name, pattern in sp.SECRET_PATTERNS:
+            for match in pattern.finditer(line):
+                val_low = (match.group(1) if match.lastindex else match.group(0)).lower()
+                if any(hint in val_low for hint in _VALUE_PLACEHOLDER_HINTS):
+                    continue
+                if rule_name in _HEADER_ONLY_RULES and any(
+                    hint in low for hint in sp.PLACEHOLDER_HINTS
+                ):
+                    continue
+                loc = f"{norm_fn}:{line_no}" if norm_fn else f"line {line_no}"
+                findings.append(f"{rule_name} ({loc})")
+                break
+    return findings
+
+
+_WRITE_CONTENT_KEYS = ("Content", "CodeContent", "content")
+_EDIT_REPLACEMENT_KEYS = ("Replacement", "ReplacementContent", "replacement")
+_EDIT_TARGET_KEYS = ("Target", "TargetContent", "target", "old_string")
+_EDIT_CHUNKS_KEYS = ("Edits", "edits", "ReplacementChunks", "replacementChunks")
+_MAX_CONTEXT_FILE_BYTES = 2_000_000
+_MAX_SIMULATED_MATCHES = 1_000
+_MAX_SIMULATED_BYTES = 2_000_000
 
 
 def _extract_path_arg(args: dict[str, Any]) -> str | None:
@@ -424,6 +458,172 @@ def _extract_path_arg(args: dict[str, Any]) -> str | None:
         if isinstance(val, str) and val.strip():
             return val
     return None
+
+
+def _extract_string_fields(
+    mapping: dict[str, Any], keys: tuple[str, ...]
+) -> tuple[bool, list[str]]:
+    ok = True
+    found: list[str] = []
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        val = mapping[key]
+        if isinstance(val, str):
+            found.append(val)
+        else:
+            ok = False
+    return ok, found
+
+
+def _extract_write_payload(
+    tool_name: str, args: dict[str, Any]
+) -> tuple[list[str], list[tuple[str, str]], bool]:
+    if tool_name == "write_file":
+        ok, write_texts = _extract_string_fields(args, _WRITE_CONTENT_KEYS)
+        return write_texts, [], (not ok or not write_texts)
+
+    texts: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    r_ok, top_repls = _extract_string_fields(args, _EDIT_REPLACEMENT_KEYS)
+    t_ok, top_targets = _extract_string_fields(args, _EDIT_TARGET_KEYS)
+    malformed = not r_ok or not t_ok
+    texts.extend(top_repls)
+    if top_repls:
+        if not top_targets or any(not t for t in top_targets):
+            malformed = True
+        else:
+            for t in top_targets:
+                for r in top_repls:
+                    pairs.append((t, r))
+    elif top_targets:
+        malformed = True
+
+    for chunk_key in _EDIT_CHUNKS_KEYS:
+        if chunk_key not in args or args[chunk_key] is None:
+            continue
+        raw_chunks = args[chunk_key]
+        if not isinstance(raw_chunks, list) or not raw_chunks:
+            malformed = True
+            continue
+        for item in raw_chunks:
+            if not isinstance(item, dict):
+                malformed = True
+                continue
+            ir_ok, item_repls = _extract_string_fields(item, _EDIT_REPLACEMENT_KEYS)
+            it_ok, item_targets = _extract_string_fields(item, _EDIT_TARGET_KEYS)
+            texts.extend(item_repls)
+            if (
+                not ir_ok
+                or not it_ok
+                or not item_repls
+                or not item_targets
+                or any(not t for t in item_targets)
+            ):
+                malformed = True
+                continue
+            for t in item_targets:
+                for r in item_repls:
+                    pairs.append((t, r))
+
+    if not texts:
+        malformed = True
+    return texts, pairs, malformed
+
+
+def _resolve_target_file(target: str, data: dict[str, Any]) -> Path:
+    raw = Path(_norm_path(target)).expanduser()
+    if raw.is_absolute():
+        return raw
+    cwd = data.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return Path(cwd) / raw
+    wps = data.get("workspacePaths")
+    if isinstance(wps, list) and wps and isinstance(wps[0], str) and wps[0].strip():
+        return Path(wps[0]) / raw
+    return Path.cwd() / raw
+
+
+def _simulate_edit_changed_lines(
+    resolved_file: Path, pairs: list[tuple[str, str]]
+) -> tuple[str | None, str | None]:
+    """Liefert `(changed_lines_text, symlink_sensitive_reason)`; `(None, None)` bei Fehler/Limit."""
+    try:
+        real_path = resolved_file.resolve(strict=True)
+        sens = _sensitive_path_reason(str(real_path))
+        if sens:
+            return None, sens
+        st = real_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONTEXT_FILE_BYTES:
+            return None, None
+        norm_orig = real_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    except OSError:
+        return None, None
+
+    spans: list[tuple[int, int, str]] = []
+    single_blocks: list[str] = []
+    single_bytes = 0
+    for raw_t, raw_r in pairs:
+        t = raw_t.replace("\r\n", "\n")
+        r = raw_r.replace("\r\n", "\n")
+        if not t:
+            continue
+        start = 0
+        while True:
+            idx = norm_orig.find(t, start)
+            if idx == -1:
+                break
+            end = idx + len(t)
+            spans.append((idx, end, r))
+            if len(spans) > _MAX_SIMULATED_MATCHES:
+                return None, None
+            line_start = norm_orig.rfind("\n", 0, idx) + 1
+            line_end = norm_orig.find("\n", end)
+            if line_end == -1:
+                line_end = len(norm_orig)
+            proj_block = (line_end - line_start) - (end - idx) + len(r)
+            single_bytes += proj_block
+            if single_bytes > _MAX_SIMULATED_BYTES:
+                return None, None
+            single_blocks.append(norm_orig[line_start:idx] + r + norm_orig[end:line_end])
+            start = end
+
+    if not spans:
+        return "", None
+
+    spans.sort(key=lambda s: (s[0], s[1]))
+    non_overlapping: list[tuple[int, int, str]] = []
+    cursor = 0
+    combined_delta = 0
+    for s_start, s_end, repl in spans:
+        if s_start < cursor:
+            continue
+        non_overlapping.append((s_start, s_end, repl))
+        combined_delta += len(repl) - (s_end - s_start)
+        cursor = s_end
+
+    if len(norm_orig) + combined_delta > _MAX_SIMULATED_BYTES:
+        return None, None
+
+    candidates: list[str] = list(single_blocks)
+    parts: list[str] = []
+    cursor = 0
+    for s_start, s_end, repl in non_overlapping:
+        parts.append(norm_orig[cursor:s_start])
+        parts.append(repl)
+        cursor = s_end
+    parts.append(norm_orig[cursor:])
+    candidates.append("".join(parts))
+
+    orig_lines = set(norm_orig.splitlines())
+    seen_changed: set[str] = set()
+    changed: list[str] = []
+    for cand in candidates:
+        for line in cand.splitlines():
+            if line not in orig_lines and line not in seen_changed:
+                seen_changed.add(line)
+                changed.append(line)
+    return "\n".join(changed), None
 
 
 def main() -> None:
@@ -487,20 +687,8 @@ def main() -> None:
             if target is None:
                 _fail_safe(f"Dateipfad fehlt in {tool_name}-Argumenten")
                 return
-            text_keys = (
-                ("Content", "CodeContent", "content")
-                if tool_name == "write_file"
-                else ("Replacement", "ReplacementContent", "replacement")
-            )
-            text: str | None = None
-            for k in text_keys:
-                if k in args:
-                    if isinstance(args[k], str):
-                        text = args[k]
-                    break
-            if text is None:
-                _fail_safe(f"Inhaltsfeld fehlt in {tool_name}-Argumenten")
-                return
+
+            texts, edit_pairs, malformed = _extract_write_payload(tool_name, args)
 
             sens_reason = _sensitive_path_reason(target)
             if sens_reason:
@@ -515,7 +703,32 @@ def main() -> None:
                 )
                 return
 
-            hits = _scan_write_content(text, target)
+            hits: list[str] = []
+            for chunk in texts:
+                hits.extend(_scan_write_content(chunk, target))
+
+            context_missing = False
+            if tool_name == "edit_file" and not _is_exempt_scanner_test_file(target):
+                resolved_target = _resolve_target_file(target, data)
+                changed_text, symlink_sens = _simulate_edit_changed_lines(
+                    resolved_target, edit_pairs
+                )
+                if symlink_sens:
+                    _emit(
+                        {
+                            "decision": "force_ask",
+                            "reason": (
+                                f"H2 Secret-Guard: Schreibzugriff ({symlink_sens}). "
+                                "Bitte ausdrücklich bestätigen."
+                            ),
+                        }
+                    )
+                    return
+                if changed_text is None:
+                    context_missing = True
+                elif changed_text:
+                    hits.extend(_scan_write_content(changed_text, target))
+
             if hits:
                 _emit(
                     {
@@ -528,6 +741,23 @@ def main() -> None:
                     }
                 )
                 return
+
+            if malformed:
+                _fail_safe(f"Inhaltsfeld fehlt oder ungültig in {tool_name}-Argumenten")
+                return
+
+            if context_missing:
+                _emit(
+                    {
+                        "decision": "force_ask",
+                        "reason": (
+                            f"H2 Secret-Guard: Zieldatei (`{target}`) für Kontextprüfung "
+                            "nicht lesbar – bitte bestätigen."
+                        ),
+                    }
+                )
+                return
+
             _emit({"decision": "allow"})
             return
 

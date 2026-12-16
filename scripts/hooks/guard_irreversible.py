@@ -2,7 +2,7 @@
 """Antigravity PreToolUse Hook H1: Guard gegen irreversible / destruktive Shell-Kommandos.
 
 Vertrag:
-- `decision` ist Pflichtfeld (leeres `{}` triggert Fail-Closed-`deny`).
+- `decision` ist Pflichtfeld (Workspace-Hooks laufen bei leerem/ungültigem Output Fail-Open).
 - Unauffällige Kommandos -> `{"decision": "allow"}` (Exit 0).
 - Destruktive / irreversible Kommandos -> `{"decision": "force_ask", "reason": "..."}` (Exit 0).
 - Parser-/Payload-Fehler -> Fail-Safe `force_ask` (Exit 0).
@@ -128,6 +128,12 @@ def _split_shell_segments(command: str) -> list[str]:
                 continue
             if ch in "&|":
                 prev = buf[-1] if buf else ""
+                nxt = command[i + 1] if i + 1 < n else ""
+                if ch == "&" and nxt == ">":
+                    op = "&>>" if (i + 2 < n and command[i + 2] == ">") else "&>"
+                    buf.append(f" {op} ")
+                    i += len(op)
+                    continue
                 if ch == "&" and prev == ">":
                     buf.append(ch)
                     i += 1
@@ -349,8 +355,18 @@ _GH_BLOCKED_SUBCMDS: dict[str, frozenset[str]] = {
 }
 
 
-def _check_gh(tokens: list[str]) -> str | None:
+def _check_gh(tokens: list[str], segment: str = "") -> str | None:
     """Schützt GitHub-Governance (PR-Labels, Merges, Rulesets, Secrets) vor stillem Agent-Bypass."""
+    rest = tokens[1:]
+    # Nur exaktes `gh <cmd> [<subcmd>] --help` ohne Kommentare/Redirects/Expansionen erlauben
+    # (`-h` bleibt gesperrt, da es bei `gh auth` für `--hostname` steht).
+    if (
+        not any(ch in segment for ch in "#<>$`")
+        and len(rest) in {2, 3}
+        and rest[-1] == "--help"
+        and all(re.fullmatch(r"[a-z][a-z-]*", t) for t in rest[:-1])
+    ):
+        return None
     pos_args: list[str] = []
     i = 1
     while i < len(tokens):
@@ -462,7 +478,7 @@ def _inspect_command(command: str, depth: int = 0) -> str | None:
                 return hit
 
         if cmd0 == "gh":
-            hit = _check_gh(tokens)
+            hit = _check_gh(tokens, segment)
             if hit:
                 return hit
 

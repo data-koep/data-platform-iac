@@ -79,6 +79,9 @@ def test_hooks_json_references_existing_executable_scripts() -> None:
         "gh auth status",
         "gh issue list",
         "gh pr view 1",
+        "gh auth login --help",
+        "gh auth token --help",
+        "gh pr merge --help",
         "codex login status",
         "codex review --base origin/main",
     ],
@@ -98,6 +101,7 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "git push --force origin main",
         "git push -f origin feature/x",
         "git reset --hard HEAD~1",
+        "git reset --hard&>>reset.log",
         "rm -rf /opt/stacks/inkasso",
         "sudo rm -rf /var/lib/postgresql",
         "qm rollback 103 s01_fresh",
@@ -118,6 +122,15 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "gh label create verified:critical --force",
         "gh repo edit --visibility private",
         "gh secret set DEMO",
+        "gh auth login -h github.com",
+        "gh pr edit 1 --add-label verified:critical --help",
+        "gh pr edit 1 -b --help",
+        "gh api repos/data-koep/data-platform-iac/issues/1/labels -- --help",
+        "gh pr close 1 # see gh pr close --help",
+        "gh api --help > /tmp/gh_help_out",
+        "gh api --help &> /tmp/gh_help_out",
+        "gh api --help&>/tmp/gh_help_out",
+        "gh api --help &>> /tmp/gh_help_out",
         'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
 )
@@ -149,6 +162,11 @@ def test_h2_allows_non_sensitive_reads_and_placeholder_writes() -> None:
 
     env_example_ok = _run_hook(H2_SCRIPT, _tool_payload("read_file", {"Path": ".env.example"}))
     assert env_example_ok["decision"] == "allow"
+
+    gh_help_ok = _run_hook(
+        H2_SCRIPT, _tool_payload("run_command", {"CommandLine": "gh auth token --help"})
+    )
+    assert gh_help_ok["decision"] == "allow"
 
     placeholder_write = _run_hook(
         H2_SCRIPT,
@@ -185,6 +203,7 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
     "cmd",
     [
         "cat .env",
+        "cat .env&>out.log",
         "head -n 5 stacks/inkasso/.env",
         'bash -c "cat ~/.ssh/id_rsa"',
         "python3 -c \"print(open('.env').read())\"",
@@ -196,6 +215,8 @@ def test_h2_forces_ask_on_sensitive_file_reads(sensitive_path: str) -> None:
         "cat ~/.codex/auth.json",
         "python3 -c \"print(open('/home/dko/.codex/auth.json').read())\"",
         "gh auth token",
+        "gh auth token # --help",
+        "gh auth token --help &> /tmp/gh_tok_out",
         'bash -c "gh auth token"',
     ],
 )
@@ -232,3 +253,177 @@ def test_h2_denies_secret_writes_into_repo_files(label: str, secret_content: str
 def test_h2_fails_safe_on_malformed_payload() -> None:
     res = _run_hook(H2_SCRIPT, "not-json")
     assert res["decision"] == "force_ask"
+
+
+def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
+    drawio_file = tmp_path / "arch.drawio"
+    drawio_file.write_text("<mxGraphModel>\nold-1\nold-2\n</mxGraphModel>\n", encoding="utf-8")
+
+    clean_multi = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(drawio_file),
+                "Edits": [
+                    {"Target": "old-1", "Replacement": "new-1"},
+                    {"Target": "old-2", "Replacement": ""},
+                ],
+            },
+        ),
+    )
+    assert clean_multi["decision"] == "allow"
+
+    env_multi = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": "stacks/inkasso/.env",
+                "Edits": [{"Target": "A=1", "Replacement": "A=2"}],
+            },
+        ),
+    )
+    assert env_multi["decision"] == "force_ask"
+
+    demo_file = tmp_path / "demo.py"
+    demo_file.write_text(
+        "a = 1\n"
+        "b = 2\n"
+        'api_key = "test_dummy_key"\n'
+        'client(password="dummy_pw_slot", mode="dev")\n'
+        'latest_client = client(password="existing_hint_slot", host="db.example.com")\n',
+        encoding="utf-8",
+    )
+
+    secret_val = "token = " + '"' + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2" + '"'
+    # Chunk 1 enthält absichtlich einen Placeholder-Hint ohne Newline, darf Chunk 2 nicht maskieren.
+    secret_in_second_chunk = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Edits": [
+                    {"Target": "a = 1", "Replacement": "# test_hint"},
+                    {"Target": "b = 2", "Replacement": secret_val},
+                ],
+            },
+        ),
+    )
+    assert secret_in_second_chunk["decision"] == "deny"
+
+    mixed_top_and_edits = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Replacement": "harmless = True",
+                "Edits": [{"Target": "b = 2", "Replacement": secret_val}],
+            },
+        ),
+    )
+    assert mixed_top_and_edits["decision"] == "deny"
+
+    # Secret in validem Feld neben kaputtem Zusatzfeld muss weiterhin hart `deny` liefern.
+    secret_with_malformed_edits = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Target": "a = 1",
+                "Replacement": secret_val,
+                "Edits": [],
+            },
+        ),
+    )
+    assert secret_with_malformed_edits["decision"] == "deny"
+
+    # Teil-Replacement ohne Key/Quotes im Wert selbst muss über den Dateikontext erkannt werden.
+    bare_val = "Sup3r" + "S3cretPr0dPassw0rd99!"
+    partial_assignment_edit = _run_hook(
+        H2_SCRIPT,
+        {
+            "cwd": str(tmp_path),
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "demo.py",
+                    "Edits": [{"Target": "test_dummy_key", "Replacement": bare_val}],
+                },
+            },
+        },
+    )
+    assert partial_assignment_edit["decision"] == "deny"
+
+    # Zweiter Edit auf derselben Zeile mit `test_`-Hint darf das Secret-Assignment nicht maskieren.
+    same_line_masked_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Edits": [
+                    {"Target": "dummy_pw_slot", "Replacement": bare_val},
+                    {"Target": 'mode="dev"', "Replacement": 'mode="test_mode"'},
+                ],
+            },
+        ),
+    )
+    assert same_line_masked_edit["decision"] == "deny"
+
+    # Substrings wie `latest_` oder `example.com` außerhalb des Werts dürfen nicht maskieren.
+    existing_hint_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Edits": [{"Target": "existing_hint_slot", "Replacement": bare_val}],
+            },
+        ),
+    )
+    assert existing_hint_edit["decision"] == "deny"
+
+    # Übermäßige Match-/Ausgabe-Expansion (DoS gegen 5s-Hook-Timeout) fällt auf force_ask zurück.
+    many_spaces_file = tmp_path / "spaces.py"
+    many_spaces_file.write_text("x " * 1500 + "\n", encoding="utf-8")
+    oversized_sim = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(many_spaces_file),
+                "Edits": [{"Target": " ", "Replacement": "y" * 2048}],
+            },
+        ),
+    )
+    assert oversized_sim["decision"] == "force_ask"
+
+    # Fehlt die Zieldatei (Kontext nicht prüfbar), fällt edit_file sicher auf force_ask zurück.
+    missing_context_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(tmp_path / "does_not_exist.py"),
+                "Edits": [{"Target": "CHANGE_ME", "Replacement": bare_val}],
+            },
+        ),
+    )
+    assert missing_context_edit["decision"] == "force_ask"
+
+    for bad_edits in (
+        [],
+        "not-a-list",
+        [{"Target": "only-target"}],
+        [{"Replacement": "missing-target"}],
+        [{"Target": "a = 1", "Replacement": "ok"}, {"Target": "b = 2", "Replacement": 123}],
+    ):
+        bad_res = _run_hook(
+            H2_SCRIPT,
+            _tool_payload("edit_file", {"Path": str(demo_file), "Edits": bad_edits}),
+        )
+        assert bad_res["decision"] == "force_ask", f"Erwartet force_ask für Edits={bad_edits!r}"
