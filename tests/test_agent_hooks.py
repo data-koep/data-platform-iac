@@ -124,6 +124,8 @@ def test_h1_allows_safe_commands(cmd: str) -> None:
         "gh pr edit 1 --add-label verified:critical --help",
         "gh pr edit 1 -b --help",
         "gh api repos/data-koep/data-platform-iac/issues/1/labels -- --help",
+        "gh pr close 1 # see gh pr close --help",
+        "gh api --help > /tmp/gh_help_out",
         'bash -c "gh pr edit 1 --add-label verified:high"',
     ],
 )
@@ -240,13 +242,16 @@ def test_h2_fails_safe_on_malformed_payload() -> None:
     assert res["decision"] == "force_ask"
 
 
-def test_h2_handles_multi_edit_file_payloads() -> None:
+def test_h2_handles_multi_edit_file_payloads(tmp_path: Path) -> None:
+    drawio_file = tmp_path / "arch.drawio"
+    drawio_file.write_text("<mxGraphModel>\nold-1\nold-2\n</mxGraphModel>\n", encoding="utf-8")
+
     clean_multi = _run_hook(
         H2_SCRIPT,
         _tool_payload(
             "edit_file",
             {
-                "Path": "floorplan/arch.drawio",
+                "Path": str(drawio_file),
                 "Edits": [
                     {"Target": "old-1", "Replacement": "new-1"},
                     {"Target": "old-2", "Replacement": ""},
@@ -268,6 +273,9 @@ def test_h2_handles_multi_edit_file_payloads() -> None:
     )
     assert env_multi["decision"] == "force_ask"
 
+    demo_file = tmp_path / "demo.py"
+    demo_file.write_text('a = 1\nb = 2\napi_key = "test_dummy_key"\n', encoding="utf-8")
+
     secret_val = "token = " + '"' + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2" + '"'
     # Chunk 1 enthält absichtlich einen Placeholder-Hint ohne Newline, darf Chunk 2 nicht maskieren.
     secret_in_second_chunk = _run_hook(
@@ -275,10 +283,10 @@ def test_h2_handles_multi_edit_file_payloads() -> None:
         _tool_payload(
             "edit_file",
             {
-                "Path": "scripts/demo.py",
+                "Path": str(demo_file),
                 "Edits": [
-                    {"Target": "a", "Replacement": "# test_hint"},
-                    {"Target": "b", "Replacement": secret_val},
+                    {"Target": "a = 1", "Replacement": "# test_hint"},
+                    {"Target": "b = 2", "Replacement": secret_val},
                 ],
             },
         ),
@@ -290,22 +298,68 @@ def test_h2_handles_multi_edit_file_payloads() -> None:
         _tool_payload(
             "edit_file",
             {
-                "Path": "scripts/demo.py",
+                "Path": str(demo_file),
                 "Replacement": "harmless = True",
-                "Edits": [{"Target": "b", "Replacement": secret_val}],
+                "Edits": [{"Target": "b = 2", "Replacement": secret_val}],
             },
         ),
     )
     assert mixed_top_and_edits["decision"] == "deny"
 
+    # Secret in validem Feld neben kaputtem Zusatzfeld muss weiterhin hart `deny` liefern.
+    secret_with_malformed_edits = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(demo_file),
+                "Target": "a = 1",
+                "Replacement": secret_val,
+                "Edits": [],
+            },
+        ),
+    )
+    assert secret_with_malformed_edits["decision"] == "deny"
+
+    # Teil-Replacement ohne Key/Quotes im Wert selbst muss über den Dateikontext erkannt werden.
+    bare_val = "Sup3r" + "S3cretPr0dPassw0rd99!"
+    partial_assignment_edit = _run_hook(
+        H2_SCRIPT,
+        {
+            "cwd": str(tmp_path),
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "demo.py",
+                    "Edits": [{"Target": "test_dummy_key", "Replacement": bare_val}],
+                },
+            },
+        },
+    )
+    assert partial_assignment_edit["decision"] == "deny"
+
+    # Fehlt die Zieldatei (Kontext nicht prüfbar), fällt edit_file sicher auf force_ask zurück.
+    missing_context_edit = _run_hook(
+        H2_SCRIPT,
+        _tool_payload(
+            "edit_file",
+            {
+                "Path": str(tmp_path / "does_not_exist.py"),
+                "Edits": [{"Target": "CHANGE_ME", "Replacement": bare_val}],
+            },
+        ),
+    )
+    assert missing_context_edit["decision"] == "force_ask"
+
     for bad_edits in (
         [],
         "not-a-list",
         [{"Target": "only-target"}],
-        [{"Target": "a", "Replacement": "ok"}, {"Target": "b", "Replacement": 123}],
+        [{"Replacement": "missing-target"}],
+        [{"Target": "a = 1", "Replacement": "ok"}, {"Target": "b = 2", "Replacement": 123}],
     ):
         bad_res = _run_hook(
             H2_SCRIPT,
-            _tool_payload("edit_file", {"Path": "scripts/demo.py", "Edits": bad_edits}),
+            _tool_payload("edit_file", {"Path": str(demo_file), "Edits": bad_edits}),
         )
         assert bad_res["decision"] == "force_ask", f"Erwartet force_ask für Edits={bad_edits!r}"

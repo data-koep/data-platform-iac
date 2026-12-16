@@ -349,11 +349,17 @@ _GH_BLOCKED_SUBCMDS: dict[str, frozenset[str]] = {
 }
 
 
-def _check_gh(tokens: list[str]) -> str | None:
+def _check_gh(tokens: list[str], segment: str = "") -> str | None:
     """Schützt GitHub-Governance (PR-Labels, Merges, Rulesets, Secrets) vor stillem Agent-Bypass."""
     rest = tokens[1:]
-    # Reines `--help` ohne weitere Flags/`--` (Hinweis: `-h` ist bei `gh auth` `--hostname`!).
-    if "--help" in rest and all(not t.startswith("-") or t == "--help" for t in rest):
+    # Nur exaktes `gh <cmd> [<subcmd>] --help` ohne Kommentare/Redirects/Expansionen erlauben
+    # (`-h` bleibt gesperrt, da es bei `gh auth` für `--hostname` steht).
+    if (
+        not any(ch in segment for ch in "#<>$`")
+        and len(rest) in {2, 3}
+        and rest[-1] == "--help"
+        and all(re.fullmatch(r"[a-z][a-z-]*", t) for t in rest[:-1])
+    ):
         return None
     pos_args: list[str] = []
     i = 1
@@ -466,7 +472,7 @@ def _inspect_command(command: str, depth: int = 0) -> str | None:
                 return hit
 
         if cmd0 == "gh":
-            hit = _check_gh(tokens)
+            hit = _check_gh(tokens, segment)
             if hit:
                 return hit
 

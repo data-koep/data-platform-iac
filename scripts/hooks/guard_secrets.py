@@ -15,6 +15,7 @@ import json
 import posixpath
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -420,7 +421,9 @@ def _scan_write_content(text: str, path_str: str) -> list[str]:
 
 _WRITE_CONTENT_KEYS = ("Content", "CodeContent", "content")
 _EDIT_REPLACEMENT_KEYS = ("Replacement", "ReplacementContent", "replacement")
+_EDIT_TARGET_KEYS = ("Target", "TargetContent", "target", "old_string")
 _EDIT_CHUNKS_KEYS = ("Edits", "edits", "ReplacementChunks", "replacementChunks")
+_MAX_CONTEXT_FILE_BYTES = 2_000_000
 
 
 def _extract_path_arg(args: dict[str, Any]) -> str | None:
@@ -434,41 +437,149 @@ def _extract_path_arg(args: dict[str, Any]) -> str | None:
 def _extract_string_fields(
     mapping: dict[str, Any], keys: tuple[str, ...]
 ) -> tuple[bool, list[str]]:
+    ok = True
     found: list[str] = []
     for key in keys:
         if key not in mapping or mapping[key] is None:
             continue
         val = mapping[key]
-        if not isinstance(val, str):
-            return False, []
-        found.append(val)
-    return True, found
+        if isinstance(val, str):
+            found.append(val)
+        else:
+            ok = False
+    return ok, found
 
 
-def _extract_write_texts(tool_name: str, args: dict[str, Any]) -> list[str] | None:
+def _extract_write_payload(
+    tool_name: str, args: dict[str, Any]
+) -> tuple[list[str], list[tuple[str, str]], bool]:
     if tool_name == "write_file":
-        ok, texts = _extract_string_fields(args, _WRITE_CONTENT_KEYS)
-        return texts if (ok and texts) else None
+        ok, write_texts = _extract_string_fields(args, _WRITE_CONTENT_KEYS)
+        return write_texts, [], (not ok or not write_texts)
 
-    ok, texts = _extract_string_fields(args, _EDIT_REPLACEMENT_KEYS)
-    if not ok:
-        return None
+    texts: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    r_ok, top_repls = _extract_string_fields(args, _EDIT_REPLACEMENT_KEYS)
+    t_ok, top_targets = _extract_string_fields(args, _EDIT_TARGET_KEYS)
+    malformed = not r_ok or not t_ok
+    texts.extend(top_repls)
+    if top_repls:
+        if not top_targets or any(not t for t in top_targets):
+            malformed = True
+        else:
+            for t in top_targets:
+                for r in top_repls:
+                    pairs.append((t, r))
+    elif top_targets:
+        malformed = True
 
     for chunk_key in _EDIT_CHUNKS_KEYS:
         if chunk_key not in args or args[chunk_key] is None:
             continue
         raw_chunks = args[chunk_key]
         if not isinstance(raw_chunks, list) or not raw_chunks:
-            return None
+            malformed = True
+            continue
         for item in raw_chunks:
             if not isinstance(item, dict):
-                return None
-            item_ok, item_texts = _extract_string_fields(item, _EDIT_REPLACEMENT_KEYS)
-            if not item_ok or not item_texts:
-                return None
-            texts.extend(item_texts)
+                malformed = True
+                continue
+            ir_ok, item_repls = _extract_string_fields(item, _EDIT_REPLACEMENT_KEYS)
+            it_ok, item_targets = _extract_string_fields(item, _EDIT_TARGET_KEYS)
+            texts.extend(item_repls)
+            if (
+                not ir_ok
+                or not it_ok
+                or not item_repls
+                or not item_targets
+                or any(not t for t in item_targets)
+            ):
+                malformed = True
+                continue
+            for t in item_targets:
+                for r in item_repls:
+                    pairs.append((t, r))
 
-    return texts or None
+    if not texts:
+        malformed = True
+    return texts, pairs, malformed
+
+
+def _resolve_target_file(target: str, data: dict[str, Any]) -> Path:
+    raw = Path(_norm_path(target)).expanduser()
+    if raw.is_absolute():
+        return raw
+    cwd = data.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return Path(cwd) / raw
+    wps = data.get("workspacePaths")
+    if isinstance(wps, list) and wps and isinstance(wps[0], str) and wps[0].strip():
+        return Path(wps[0]) / raw
+    return Path.cwd() / raw
+
+
+def _simulate_edit_changed_lines(
+    resolved_file: Path, pairs: list[tuple[str, str]]
+) -> tuple[str | None, str | None]:
+    """Liefert `(changed_lines_text, symlink_sensitive_reason)`; `(None, None)` wenn unlesbar."""
+    try:
+        real_path = resolved_file.resolve(strict=True)
+        sens = _sensitive_path_reason(str(real_path))
+        if sens:
+            return None, sens
+        st = real_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONTEXT_FILE_BYTES:
+            return None, None
+        norm_orig = real_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    except OSError:
+        return None, None
+
+    spans: list[tuple[int, int, str]] = []
+    extra_candidates: list[str] = []
+    for raw_t, raw_r in pairs:
+        t = raw_t.replace("\r\n", "\n")
+        r = raw_r.replace("\r\n", "\n")
+        if not t:
+            continue
+        start = 0
+        while True:
+            idx = norm_orig.find(t, start)
+            if idx == -1:
+                break
+            spans.append((idx, idx + len(t), r))
+            start = idx + len(t)
+
+    if not spans:
+        return "", None
+
+    spans.sort(key=lambda s: (s[0], s[1]))
+    parts: list[str] = []
+    cursor = 0
+    had_overlap = False
+    for s_start, s_end, repl in spans:
+        if s_start < cursor:
+            had_overlap = True
+            continue
+        parts.append(norm_orig[cursor:s_start])
+        parts.append(repl)
+        cursor = s_end
+    parts.append(norm_orig[cursor:])
+    extra_candidates.append("".join(parts))
+
+    if had_overlap:
+        for raw_t, raw_r in pairs:
+            t = raw_t.replace("\r\n", "\n")
+            r = raw_r.replace("\r\n", "\n")
+            if t and t in norm_orig:
+                extra_candidates.append(norm_orig.replace(t, r))
+
+    orig_lines = set(norm_orig.splitlines())
+    changed: list[str] = []
+    for cand in extra_candidates:
+        for line in cand.splitlines():
+            if line not in orig_lines:
+                changed.append(line)
+    return "\n".join(changed), None
 
 
 def main() -> None:
@@ -532,10 +643,8 @@ def main() -> None:
             if target is None:
                 _fail_safe(f"Dateipfad fehlt in {tool_name}-Argumenten")
                 return
-            texts = _extract_write_texts(tool_name, args)
-            if texts is None:
-                _fail_safe(f"Inhaltsfeld fehlt in {tool_name}-Argumenten")
-                return
+
+            texts, edit_pairs, malformed = _extract_write_payload(tool_name, args)
 
             sens_reason = _sensitive_path_reason(target)
             if sens_reason:
@@ -553,6 +662,29 @@ def main() -> None:
             hits: list[str] = []
             for chunk in texts:
                 hits.extend(_scan_write_content(chunk, target))
+
+            context_missing = False
+            if tool_name == "edit_file" and not _is_exempt_scanner_test_file(target):
+                resolved_target = _resolve_target_file(target, data)
+                changed_text, symlink_sens = _simulate_edit_changed_lines(
+                    resolved_target, edit_pairs
+                )
+                if symlink_sens:
+                    _emit(
+                        {
+                            "decision": "force_ask",
+                            "reason": (
+                                f"H2 Secret-Guard: Schreibzugriff ({symlink_sens}). "
+                                "Bitte ausdrücklich bestätigen."
+                            ),
+                        }
+                    )
+                    return
+                if changed_text is None:
+                    context_missing = True
+                elif changed_text:
+                    hits.extend(_scan_write_content(changed_text, target))
+
             if hits:
                 _emit(
                     {
@@ -565,6 +697,23 @@ def main() -> None:
                     }
                 )
                 return
+
+            if malformed:
+                _fail_safe(f"Inhaltsfeld fehlt oder ungültig in {tool_name}-Argumenten")
+                return
+
+            if context_missing:
+                _emit(
+                    {
+                        "decision": "force_ask",
+                        "reason": (
+                            f"H2 Secret-Guard: Zieldatei (`{target}`) für Kontextprüfung "
+                            "nicht lesbar – bitte bestätigen."
+                        ),
+                    }
+                )
+                return
+
             _emit({"decision": "allow"})
             return
 
