@@ -145,3 +145,19 @@ uv run python evals/sql/score_answers.py --observations /tmp/beispiel.jsonl
   auf beiden Achsen die bekannten Fälle 1–15 von den neuen 16–30.
   Exit 0 bedeutet
   eine abgeschlossene Auswertung. Der Bericht bleibt als Entwurf markiert.
+
+## Varianten-Runner (B/C) und Vergleichsmatrix
+
+`compare_variants.py` führt Variante B (Gold-Metadaten) oder C (B plus
+Vektorsuche über einen freigegebenen Korpus) gegen einen lokalen
+Loopback-Endpunkt (`temperature=0`, Standardbudget: 3 SQL-Versuche, 60 s je
+Frage) aus, prüft vorab das SQL-Gate fail-closed (`preflight`), protokolliert
+Latenz/Tokens/Peak-RAM und erzeugt paarweise Vergleichsmatrizen über
+`score_answers.py`.
+
+```bash
+uv run python evals/sql/compare_variants.py preflight
+uv run python evals/sql/compare_variants.py run --variant B --model MODEL --out /tmp/run-b.json
+uv run python evals/sql/compare_variants.py run --variant C --model MODEL --corpus /pfad/doku.parquet --out /tmp/run-c.json
+uv run python evals/sql/compare_variants.py compare --runs /tmp/run-b.json /tmp/run-c.json
+```
