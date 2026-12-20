@@ -4,6 +4,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+import duckdb
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -38,6 +39,9 @@ def test_build_corpus_is_deterministic_and_leak_free(
         "Schuldner 1",
         "800",
         "51.50",
+        "Erfolgsquote",
+        "durchschnittlicher Erlös",
+        "Kampagnenkosten",
     ):
         assert forbidden not in raw
 
@@ -81,11 +85,18 @@ def test_build_corpus_is_deterministic_and_leak_free(
         ),
         ({"body": "Stichtag 2026-02-05 darf nicht im Fachkorpus stehen."}, "Fixture-Datum"),
         ({"body": "Der offene Betrag ist 156.00 EUR."}, "Fixture-Betrag"),
+        ({"body": "Mahngebühren: 6.00 € und Zinsen: 1,00 €."}, "Fixture-Betrag"),
+        ({"body": "Endbestand 800 € am Jahresende."}, "Fixture-Betrag"),
         ({"body": "Beispiel für Akte 102 im Testbestand."}, "Fixture-ID"),
+        ({"body": "HTML-Entity Akte&nbsp;102 nach Bereinigung."}, "Fixture-ID"),
+        (
+            {"body": "SQL mit Markup: SELECT COUNT(akte_id) <br>FROM int_aktensalden"},
+            "Referenz-SQL",
+        ),
         ({"body": "Adressen von Schuldner 1 sind maskiert."}, "Fixture-ID"),
         (
             {"source_url": "https://dba.stackexchange.com/questions/32890"},
-            "PostgreSQL-DBA-Marker",
+            "Nicht freigegebene Quelle",
         ),
         ({"body": "In pg_stat_activity sieht man wartende Sessions."}, "PostgreSQL-DBA-Marker"),
         (
@@ -130,6 +141,30 @@ def test_validate_no_leaks_checks_draft_cases_and_missing_sql_dir(tmp_path: Path
         builder.validate_no_leaks(leaking, sql_dir=sql_dir)
     with pytest.raises(ValueError, match="fehlt"):
         builder.validate_no_leaks(leaking, sql_dir=tmp_path / "missing")
+
+    # Einzelne leere SQL-Referenzdatei muss fail-closed scheitern
+    empty_golden = tmp_path / "empty_golden"
+    empty_golden.mkdir()
+    (empty_golden / "golden_sql.jsonl").write_text("", encoding="utf-8")
+    _write_jsonl(
+        empty_golden / "draft_cases.jsonl",
+        [{"id": 1, "sql": "SELECT SUM(offen) FROM fct_forderungskomponenten"}],
+    )
+    with pytest.raises(ValueError, match="Keine Referenz-SQL-Abfragen"):
+        builder.validate_no_leaks(leaking, sql_dir=empty_golden)
+
+    # Echte Zeile aus dba_pg_mini.parquet muss vollständig abgewiesen werden
+    dba_parquet = builder.ROOT / "fixtures" / "dba_pg_mini.parquet"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        row = conn.execute(
+            "SELECT doc_id, source_url, license, body FROM read_parquet(?) "
+            "WHERE doc_id = 'syn000' LIMIT 1",
+            [str(dba_parquet)],
+        ).fetchone()
+    assert row is not None
+    dba_doc = dict(zip(builder.REQUIRED_FIELDS, row, strict=True))
+    with pytest.raises(ValueError, match="Nicht freigegebene Quelle"):
+        builder.validate_no_leaks([dba_doc])
 
 
 def test_build_corpus_rejects_duplicate_ids_and_missing_fields(tmp_path: Path) -> None:

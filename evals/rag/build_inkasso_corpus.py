@@ -22,20 +22,23 @@ from stacks.rag.ingest import chunks, digest  # noqa: E402 -- Repo-Wurzel für N
 DEFAULT_SOURCE = ROOT / "inkasso_domain_docs.jsonl"
 DEFAULT_SQL_DIR = ROOT.parent / "sql"
 REQUIRED_FIELDS = ("doc_id", "source_url", "license", "body")
+APPROVED_SOURCE_PREFIXES = ("repo://dbt/models/", "internal://inkasso-domain/")
 
 _FIXTURE_DATE = r"\b(?:2026-01-31|2026-02-04|2026-02-05|31\.01\.2026|04\.02\.2026|05\.02\.2026)\b"
 _FIXTURE_AMOUNT = (
-    r"(?<!\d)(?:156[.,]00|150[.,]00|48[.,]75|100[.,]25|54[.,]75|51[.,]50|800[.,]00)(?!\d)"
+    r"(?<!\d)(?:156[.,]00|150[.,]00|48[.,]75|100[.,]25|54[.,]75|51[.,]50|800[.,]00"
+    r"|6[.,]00|1[.,]00|0[.,]50)(?!\d)"
+    r"|(?<!\d)(?:156|150|800|200|100|51|6|1)\s*(?:€|eur\b)"
 )
 _FIXTURE_ID = r"\b(?:akte_id\s*=\s*102|akte\s+102|schuldner_id\s*=\s*1|schuldner\s+1)\b"
 _DBA_MARKER = (
-    r"dba\.stackexchange\.com|\bpg_stat_activity\b"
+    r"dba\.stackexchange\.com|synthetic://fixture/|\bpg_stat_activity\b"
     r"|\bcreate\s+index\s+concurrently\b|\bdba_pg_mini\b"
 )
 
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Fixture-Datum", re.compile(_FIXTURE_DATE)),
-    ("Fixture-Betrag", re.compile(_FIXTURE_AMOUNT)),
+    ("Fixture-Betrag", re.compile(_FIXTURE_AMOUNT, re.IGNORECASE)),
     ("Fixture-ID", re.compile(_FIXTURE_ID, re.IGNORECASE)),
     ("PostgreSQL-DBA-Marker", re.compile(_DBA_MARKER, re.IGNORECASE)),
 )
@@ -52,26 +55,38 @@ def _load_forbidden_sql(sql_dir: Path) -> list[str]:
         path = sql_dir / name
         if not path.is_file():
             raise ValueError(f"SQL-Referenzdatei fehlt: {path}")
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip() and isinstance(sql := json.loads(line).get("sql"), str) and sql.strip():
-                queries.append(_normalize_sql(sql))
-    if not queries:
-        raise ValueError(f"Keine Referenz-SQL-Abfragen in {sql_dir}")
+        file_queries = [
+            _normalize_sql(sql)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and isinstance(sql := json.loads(line).get("sql"), str) and sql.strip()
+        ]
+        if not file_queries:
+            raise ValueError(f"Keine Referenz-SQL-Abfragen in {path}")
+        queries.extend(file_queries)
     return queries
 
 
+def _check_text_clean(doc_id: str, haystack: str, forbidden_sql: Sequence[str]) -> None:
+    for label, pattern in FORBIDDEN_PATTERNS:
+        if match := pattern.search(haystack):
+            raise ValueError(f"Anti-Leak-Verstoß ({label}) in {doc_id}: {match.group(0)!r}")
+    normalized = _normalize_sql(haystack)
+    if any(sql in normalized for sql in forbidden_sql):
+        raise ValueError(f"Anti-Leak-Verstoß (Referenz-SQL) in {doc_id}")
+
+
 def validate_no_leaks(docs: Sequence[dict[str, str]], *, sql_dir: Path | None = None) -> None:
-    """Prüft alle Dokumente fail-closed auf Fixture-, Referenz-SQL- und DBA-Leaks."""
+    """Prüft Roh- und bereinigte Chunk-Texte sowie Quell-Allowlist fail-closed auf Leaks."""
     forbidden_sql = _load_forbidden_sql(sql_dir or DEFAULT_SQL_DIR)
     for index, doc in enumerate(docs):
         doc_id = doc.get("doc_id", f"#{index}")
-        haystack = "\n".join(doc.get(field, "") for field in ("doc_id", "source_url", "body"))
-        for label, pattern in FORBIDDEN_PATTERNS:
-            if match := pattern.search(haystack):
-                raise ValueError(f"Anti-Leak-Verstoß ({label}) in {doc_id}: {match.group(0)!r}")
-        normalized = _normalize_sql(haystack)
-        if any(sql in normalized for sql in forbidden_sql):
-            raise ValueError(f"Anti-Leak-Verstoß (Referenz-SQL) in {doc_id}")
+        source_url = doc.get("source_url", "")
+        if not source_url.startswith(APPROVED_SOURCE_PREFIXES):
+            raise ValueError(f"Nicht freigegebene Quelle in {doc_id}: {source_url!r}")
+        raw_haystack = "\n".join(doc.get(field, "") for field in ("doc_id", "source_url", "body"))
+        _check_text_clean(doc_id, raw_haystack, forbidden_sql)
+        cleaned_body = " ".join(chunks(doc.get("body", "")))
+        _check_text_clean(doc_id, f"{doc_id}\n{source_url}\n{cleaned_body}", forbidden_sql)
 
 
 def _load_docs(source: Path) -> list[dict[str, str]]:
