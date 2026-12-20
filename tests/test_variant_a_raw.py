@@ -152,6 +152,16 @@ def _build_synthetic_bronze_and_gold(root: Path) -> tuple[Path, Path, Path, Path
         _write_parquet(db, tilg_d1, d2 / "tilgungs_zuordnungen.parquet", empty=True)
         _write_parquet(db, tilg_d1, d3 / "tilgungs_zuordnungen.parquet", empty=True)
 
+    # Bronze-Manifeste mit Vorgängerkette (inkl. legitimem Kalenderabstand 31.01. -> 04.02.)
+    for part, day_s, prev_s in (
+        (d1, "2026-01-31", None),
+        (d2, "2026-02-04", "2026-01-31"),
+        (d3, "2026-02-05", "2026-02-04"),
+    ):
+        (part / "manifest.json").write_text(
+            json.dumps({"stichtag": day_s, "vorgaenger": prev_s}), encoding="utf-8"
+        )
+
     # Materialisierte Gold-DB (analog mini.sql)
     gold_mat = root / "gold_mat.duckdb"
     with duckdb.connect(str(gold_mat)) as gdb:
@@ -402,3 +412,65 @@ def test_python_312_ast_compatibility() -> None:
     for rel in ("stacks/rag/sql_gate.py", "evals/sql/raw_snapshot.py"):
         source = (REPO_ROOT / rel).read_text(encoding="utf-8")
         ast.parse(source, filename=rel, feature_version=(3, 12))
+
+
+def test_erasure_register_atomic_publish_chain_spill_and_batching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bronze, erased, gold_mat, _ = _build_synthetic_bronze_and_gold(tmp_path)
+    out = tmp_path / "raw_auto.duckdb"
+
+    # 1. Weggelassenes --erased löst benachbartes erased.json auf und maskiert Schuldner 1
+    monkeypatch.setattr(snap, "_BATCH_SIZE", 2)  # Erzwingt mehrfache Batch-Übergänge
+    manifest = snap.build_raw_snapshot(bronze, None, out, gold_db=gold_mat)
+    assert manifest["erased_count"] == 1
+    assert manifest["masking_parity"]["matched"] is True
+
+    # 2. Fehlendes Löschregister muss fail-closed scheitern
+    erased_backup = erased.read_text(encoding="utf-8")
+    erased.unlink()
+    with pytest.raises(ValueError, match="Löschregister fehlt"):
+        snap.build_raw_snapshot(bronze, None, tmp_path / "fail.duckdb")
+    erased.write_text(erased_backup, encoding="utf-8")
+
+    # 3. Fehlgeschlagener Paritätsabgleich darf bestehende Zieldatei NICHT überschreiben
+    verified_bytes = out.read_bytes()
+    bad_gold = tmp_path / "bad_gold.duckdb"
+    bad_gold.write_bytes(gold_mat.read_bytes())
+    with duckdb.connect(str(bad_gold)) as conn:
+        conn.execute("UPDATE dim_adresse_scd2 SET ort = 'Falsch' WHERE adresse_id = 3")
+    with pytest.raises(ValueError, match="Maskierungsabweichung"):
+        snap.build_raw_snapshot(bronze, erased, out, gold_db=bad_gold)
+    assert out.read_bytes() == verified_bytes
+
+    # 4. Lückenhafte Bronze-Vorgängerkette (fehlende Zwischenpartition) muss scheitern
+    broken_bronze = tmp_path / "broken" / "bronze"
+    for name in ("stichtag=2026-01-31", "stichtag=2026-02-05"):
+        src = bronze / name
+        dst = broken_bronze / name
+        dst.mkdir(parents=True)
+        for item in src.iterdir():
+            (dst / item.name).write_bytes(item.read_bytes())
+    with pytest.raises(ValueError, match="Vorgängerkette"):
+        snap.build_raw_snapshot(broken_bronze, erased, tmp_path / "broken.duckdb")
+
+    # 5. Builder setzt explizites max_temp_directory_size (4GB bzw. 20GB bei VM-Flag)
+    seen_caps: list[str] = []
+    real_connect = duckdb.connect
+
+    def spy_connect(
+        path: str,
+        *,
+        read_only: bool = False,
+        config: dict[str, str | bool | int | float | list[str]] | None = None,
+    ) -> duckdb.DuckDBPyConnection:
+        if config and "max_temp_directory_size" in config:
+            seen_caps.append(str(config["max_temp_directory_size"]))
+        return real_connect(path, read_only=read_only, config=config or {})
+
+    monkeypatch.delenv("INKASSO_SQL_VM_SPILL", raising=False)
+    monkeypatch.setattr(duckdb, "connect", spy_connect)
+    snap.build_raw_snapshot(bronze, erased, tmp_path / "cap_default.duckdb")
+    monkeypatch.setenv("INKASSO_SQL_VM_SPILL", "1")
+    snap.build_raw_snapshot(bronze, erased, tmp_path / "cap_vm.duckdb")
+    assert seen_caps == ["4GB", "20GB"]

@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from string import Template
@@ -26,6 +27,7 @@ SOURCE_TABLES = (
     "tilgungs_zuordnungen",
 )
 ADDRESS_PII = ("strasse", "hausnummer", "plz", "ort")
+_BATCH_SIZE = 4096
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 _PART = re.compile(r"^stichtag=(\d{4}-\d{2}-\d{2})$")
 
@@ -50,12 +52,18 @@ _LEAK = Template(
     "SELECT count(*) FROM raw_${t} WHERE schuldner_id IN (SELECT id FROM erased_ids) AND (${p})"
 )
 _DAYS = Template("SELECT DISTINCT stichtag::DATE FROM ${t} WHERE stichtag IS NOT NULL")
+_RAW_VERSIONS = (
+    "SELECT adresse_id, schuldner_id, gueltig_ab, gueltig_bis, stichtag::DATE AS stichtag, "
+    "strasse, hausnummer, plz, ort FROM raw_schuldner_adressen "
+    "ORDER BY stichtag, adresse_id, schuldner_id, gueltig_ab, gueltig_bis"
+)
 _GOLD_VERSIONS = (
     "SELECT a.adresse_id, a.schuldner_id, a.gueltig_ab, a.gueltig_bis, d.stichtag, "
     "a.strasse, a.hausnummer, a.plz, a.ort "
     "FROM unnest(?::DATE[]) AS d(stichtag) INNER JOIN dim_adresse_scd2 AS a "
     "ON d.stichtag >= a.stichtag::DATE "
-    "AND (a.naechste_beobachtung IS NULL OR d.stichtag < a.naechste_beobachtung::DATE)"
+    "AND (a.naechste_beobachtung IS NULL OR d.stichtag < a.naechste_beobachtung::DATE) "
+    "ORDER BY d.stichtag, a.adresse_id, a.schuldner_id, a.gueltig_ab, a.gueltig_bis"
 )
 
 
@@ -63,6 +71,10 @@ def _ident(name: str) -> str:
     if not _IDENT.fullmatch(name):
         raise ValueError(f"Ungültiger Bezeichner: {name}")
     return name
+
+
+def _spill_cap() -> str:
+    return "20GB" if os.getenv("INKASSO_SQL_VM_SPILL") == "1" else "4GB"
 
 
 def _partitions(bronze_dir: Path) -> list[tuple[date, Path]]:
@@ -79,32 +91,53 @@ def _partitions(bronze_dir: Path) -> list[tuple[date, Path]]:
     if not found:
         raise ValueError(f"Keine Bronze-Partitionen in {root}")
     found.sort(key=lambda item: item[0])
-    for _, part in found:
+    expected_prev: str | None = None
+    for day, part in found:
         for table in SOURCE_TABLES:
             if not (part / f"{table}.parquet").is_file():
                 raise ValueError(f"Fehlende Bronze-Datei: {part / f'{table}.parquet'}")
+        manifest_path = part / "manifest.json"
+        if not manifest_path.is_file():
+            raise ValueError(f"Fehlendes Bronze-Manifest: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("stichtag") != day.isoformat():
+            raise ValueError(f"Manifest-Stichtag widerspricht Partition: {manifest_path}")
+        if manifest.get("vorgaenger") != expected_prev:
+            raise ValueError(
+                f"Lückenhafte Bronze-Vorgängerkette bei {day.isoformat()}: "
+                f"erwartet {expected_prev!r}, gefunden {manifest.get('vorgaenger')!r}"
+            )
+        expected_prev = day.isoformat()
     return found
 
 
-def _erased_ids(erased_path: Path | None) -> list[int]:
-    if erased_path is None:
-        return []
-    raw = json.loads(erased_path.read_text(encoding="utf-8"))
+def _erased_ids(bronze_dir: Path, erased_path: Path | None) -> list[int]:
+    resolved = (
+        erased_path if erased_path is not None else bronze_dir.resolve().parent / "erased.json"
+    )
+    if not resolved.is_file():
+        raise ValueError(f"Verbindliches Löschregister fehlt: {resolved}")
+    raw = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(raw, list) or any(type(x) is not int for x in raw):
         raise ValueError("erased.json muss eine Liste ganzer Zahlen enthalten")
     return sorted(set(raw))
 
 
 def build_raw_snapshot(
-    bronze_dir: Path, erased_path: Path | None, output_db: Path
+    bronze_dir: Path,
+    erased_path: Path | None,
+    output_db: Path,
+    *,
+    gold_db: Path | None = None,
 ) -> dict[str, Any]:
-    """Erzeugt eine isolierte, historisch rekonstruierte und DSGVO-bereinigte Rohdaten-DB."""
+    """Erzeugt eine isolierte, DSGVO-bereinigte Rohdaten-DB (erst nach Parität veröffentlicht)."""
     analytics = str(REPO_ROOT / "stacks" / "analytics")
     if analytics not in sys.path:
         sys.path.insert(0, analytics)
     import bronze
 
-    parts, erased = _partitions(bronze_dir), _erased_ids(erased_path)
+    parts = _partitions(bronze_dir)
+    erased = _erased_ids(bronze_dir, erased_path)
     target = output_db.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     counts: dict[str, int] = {}
@@ -112,7 +145,12 @@ def build_raw_snapshot(
         pending = Path(work) / "raw.duckdb"
         with duckdb.connect(
             str(pending),
-            config={"threads": 2, "memory_limit": "2GB", "temp_directory": f"{work}/spill"},
+            config={
+                "threads": 2,
+                "memory_limit": "2GB",
+                "temp_directory": f"{work}/spill",
+                "max_temp_directory_size": _spill_cap(),
+            },
         ) as db:
             db.execute("CREATE TEMP TABLE observed_days (stichtag DATE PRIMARY KEY)")
             db.executemany("INSERT INTO observed_days VALUES (?)", [(d,) for d, _ in parts])
@@ -132,19 +170,22 @@ def build_raw_snapshot(
                         raise ValueError(f"Unmaskierte PII nach Löschung in raw_{t}")
                 row = db.execute(_COUNT.substitute(t=f"raw_{t}")).fetchone()
                 counts[f"raw_{t}"] = int(row[0]) if row else 0
+        parity = verify_masking_parity(pending, gold_db) if gold_db is not None else None
         with pending.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         pending.replace(target)
-    return {
+    result: dict[str, Any] = {
         "observed_days": [d.isoformat() for d, _ in parts],
         "tables": counts,
         "erased_count": len(erased),
         "db_sha256": digest,
     }
+    if parity is not None:
+        result["masking_parity"] = parity
+    return result
 
 
 def _open_ro(path: Path, spill: str, *, gold_views: bool) -> duckdb.DuckDBPyConnection:
-    cap = "20GB" if os.getenv("INKASSO_SQL_VM_SPILL") == "1" else "4GB"
     db = duckdb.connect(
         str(path),
         read_only=True,
@@ -152,7 +193,7 @@ def _open_ro(path: Path, spill: str, *, gold_views: bool) -> duckdb.DuckDBPyConn
             "threads": 2,
             "memory_limit": "3GB",
             "temp_directory": spill,
-            "max_temp_directory_size": cap,
+            "max_temp_directory_size": _spill_cap(),
         },
     )
     if gold_views:
@@ -163,24 +204,26 @@ def _open_ro(path: Path, spill: str, *, gold_views: bool) -> duckdb.DuckDBPyConn
     return db
 
 
-def _index_versions(
-    rows: list[tuple[object, ...]], label: str
-) -> dict[tuple[object, ...], tuple[object, ...]]:
-    indexed: dict[tuple[object, ...], tuple[object, ...]] = {}
-    seen: set[tuple[object, object]] = set()
-    for row in rows:
-        if not isinstance(row[4], date):
-            raise ValueError(f"Ungültiger Stichtag in {label}: {row[4]!r}")
-        pk = (row[0], row[4])
-        if row[:5] in indexed or pk in seen:
-            raise ValueError(f"Doppelte Adressversion in {label}: adresse_id={row[0]} am {row[4]}")
-        seen.add(pk)
-        indexed[row[:5]] = row[5:]
-    return indexed
+def _iter_validated_versions(
+    cursor: duckdb.DuckDBPyConnection, label: str
+) -> Iterator[tuple[tuple[object, ...], tuple[object, ...]]]:
+    """Streamt sortierte Adressversionen in begrenzten Batches und prüft Stichtag/Duplikate."""
+    prev_pk: tuple[object, object] | None = None
+    while batch := cursor.fetchmany(_BATCH_SIZE):
+        for row in batch:
+            if not isinstance(row[4], date):
+                raise ValueError(f"Ungültiger Stichtag in {label}: {row[4]!r}")
+            pk = (row[4], row[0])
+            if pk == prev_pk:
+                raise ValueError(
+                    f"Doppelte Adressversion in {label}: adresse_id={row[0]} am {row[4]}"
+                )
+            prev_pk = pk
+            yield row[:5], row[5:]
 
 
 def verify_masking_parity(raw_db: Path, gold_db: Path) -> dict[str, int | bool]:
-    """Gleicht jede Adressversion in raw_schuldner_adressen gegen dim_adresse_scd2 ab."""
+    """Gleicht jede Adressversion streaming-basiert gegen dim_adresse_scd2 ab."""
     raw_path, gold_path = raw_db.resolve(strict=True), gold_db.resolve(strict=True)
     with (
         tempfile.TemporaryDirectory(prefix="parity-spill-") as spill,
@@ -230,29 +273,37 @@ def verify_masking_parity(raw_db: Path, gold_db: Path) -> dict[str, int | bool]:
         if not observed:
             raise ValueError("Keine beobachteten Stichtage für Maskierungsabgleich")
 
-        raw_rows = raw_conn.execute(
-            "SELECT adresse_id, schuldner_id, gueltig_ab, gueltig_bis, stichtag::DATE, "
-            "strasse, hausnummer, plz, ort FROM raw_schuldner_adressen"
-        ).fetchall()
-        gold_rows = gold_conn.execute(_GOLD_VERSIONS, [observed]).fetchall()
+        raw_iter = _iter_validated_versions(raw_conn.execute(_RAW_VERSIONS), "raw")
+        gold_iter = _iter_validated_versions(gold_conn.execute(_GOLD_VERSIONS, [observed]), "gold")
+        checked = masked = unmasked = 0
+        while True:
+            raw_item = next(raw_iter, None)
+            gold_item = next(gold_iter, None)
+            if raw_item is None and gold_item is None:
+                break
+            if raw_item is None or gold_item is None:
+                raise ValueError("Adressversionen zwischen Rohdaten und Gold weichen ab")
+            raw_key, raw_pii = raw_item
+            gold_key, gold_pii = gold_item
+            if raw_key != gold_key:
+                raise ValueError("Adressversionen zwischen Rohdaten und Gold weichen ab")
+            if raw_pii != gold_pii:
+                cols = ",".join(
+                    c for c, r, g in zip(ADDRESS_PII, raw_pii, gold_pii, strict=True) if r != g
+                )
+                raise ValueError(
+                    f"Maskierungsabweichung am {gold_key[4]} (adresse_id={gold_key[0]}, {cols})"
+                )
+            checked += 1
+            masked += all(v is None for v in raw_pii)
+            unmasked += any(v is not None for v in raw_pii)
 
-    raw_map, gold_map = _index_versions(raw_rows, "raw"), _index_versions(gold_rows, "gold")
-    if not raw_map or raw_map.keys() != gold_map.keys():
+    if checked == 0:
         raise ValueError("Adressversionen zwischen Rohdaten und Gold weichen ab")
-    masked = unmasked = 0
-    for key, gold_pii in gold_map.items():
-        raw_pii = raw_map[key]
-        if raw_pii != gold_pii:
-            cols = ",".join(
-                c for c, r, g in zip(ADDRESS_PII, raw_pii, gold_pii, strict=True) if r != g
-            )
-            raise ValueError(f"Maskierungsabweichung am {key[4]} (adresse_id={key[0]}, {cols})")
-        masked += all(v is None for v in raw_pii)
-        unmasked += any(v is not None for v in raw_pii)
     return {
         "matched": True,
         "observed_days": len(observed),
-        "checked_versions": len(raw_map),
+        "checked_versions": checked,
         "masked_versions": masked,
         "unmasked_versions": unmasked,
     }
@@ -271,9 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         vp.add_argument(flag, type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "build":
-        result: dict[str, Any] = build_raw_snapshot(args.bronze, args.erased, args.output)
-        if args.gold is not None:
-            result["masking_parity"] = verify_masking_parity(args.output, args.gold)
+        result = build_raw_snapshot(args.bronze, args.erased, args.output, gold_db=args.gold)
         if args.manifest_out is not None:
             args.manifest_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     else:
