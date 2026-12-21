@@ -145,3 +145,46 @@ uv run python evals/sql/score_answers.py --observations /tmp/beispiel.jsonl
   auf beiden Achsen die bekannten Fälle 1–15 von den neuen 16–30.
   Exit 0 bedeutet
   eine abgeschlossene Auswertung. Der Bericht bleibt als Entwurf markiert.
+
+## Varianten-Runner (B/C) und Vergleichsmatrix
+
+`compare_variants.py` führt Variante B (Gold-Metadaten) oder C (B plus
+Vektorsuche über einen freigegebenen Korpus) gegen einen lokalen
+Loopback-Endpunkt (`temperature=0`, Standardbudget: 3 SQL-Versuche, 60 s je
+Frage) aus, prüft vorab das SQL-Gate fail-closed (`preflight`), protokolliert
+Latenz/Tokens/Peak-RAM und erzeugt paarweise Vergleichsmatrizen über
+`score_answers.py`.
+
+```bash
+uv run python evals/sql/compare_variants.py preflight
+uv run python evals/sql/compare_variants.py run --variant B --model MODEL --out /tmp/run-b.json
+uv run python evals/sql/compare_variants.py run --variant C --model MODEL --corpus /pfad/doku.parquet --out /tmp/run-c.json
+uv run python evals/sql/compare_variants.py compare --runs /tmp/run-b.json /tmp/run-c.json
+```
+
+### Laufzeitangaben richtig lesen
+
+**`Sek.` ist keine Gesamtlaufzeit.** Die Matrix summiert die in
+`run_question` gemessene Zeit der ersten Ausführung je Frage
+(Modellaufrufe und SQL-Verarbeitung einschließlich der Versuche).
+Wiederholungsläufe stehen separat. Preflight und Schemaaufbereitung
+liegen außerhalb dieser Messung. Bei C liegen auch die Indexinitialisierung
+und die Dokumentensuche vor dem Start der Uhr. Das Standardbudget von
+60 Sekunden gilt ab `run_question`, nicht für die gesamte Wartezeit.
+
+Für eine Entscheidung zwischen B und C zusätzlich messen (im aktuellen
+Runner noch nicht erfasst):
+
+| Messgröße | Messgrenze |
+| --- | --- |
+| Gesamtlaufzeit für B und C | Gleicher Start- und Endpunkt: vom Beginn des Preflights bis zum Ende des Laufs einschließlich Aufräumen und Schreiben des Ergebnisprotokolls. |
+| Indexstart bei C | Einmalig vom Beginn der Korpusprüfung bis zum einsatzbereiten Index. |
+| Dokumentensuche bei C | Zeit je Frage einmal erfassen; Wiederholungen verwenden dieselben Treffer. |
+
+Für den Vergleich denselben Datenstand, dieselben Fragen, dasselbe Modell,
+dieselben Budgets und denselben Wiederholungsplan verwenden. Festhalten,
+ob der Lauf kalt oder warm gestartet wurde. Teilläufe als solche markieren
+und ihre Gesamtlaufzeit nicht mit vollständigen Läufen vergleichen.
+`Sek.` und Gesamtlaufzeit getrennt ausweisen; die Komponenten nicht noch
+einmal zur Gesamtlaufzeit addieren. Ob C den Aufwand lohnt, anhand der
+Antwortqualität **und** der Gesamtlaufzeit beurteilen.
