@@ -1,4 +1,4 @@
-"""Enger SQL-Dialekt für die sieben vertrauenswürdigen Gold-Modelle."""
+"""Enger SQL-Dialekt für freigegebene Gold- und Rohdaten-Modelle."""
 
 import os
 import re
@@ -23,6 +23,18 @@ GOLD = frozenset(
         "tilgungsrang_verletzungen",
     }
 )
+RAW_TABLES = frozenset(
+    {
+        "raw_akten",
+        "raw_forderungen",
+        "raw_schuldner",
+        "raw_schuldner_adressen",
+        "raw_zahlungen",
+        "raw_tilgungs_zuordnungen",
+    }
+)
+SAFE_JOIN_KINDS = frozenset({"", "INNER", "OUTER"})
+SAFE_JOIN_SIDES = frozenset({"", "LEFT", "RIGHT", "FULL"})
 NODE_NAMES = """
     select union intersect except with cte subquery from table tablealias identifier
     column star alias distinct where group having order ordered limit literal null
@@ -38,7 +50,30 @@ class QueryResult(NamedTuple):
     rows: list[tuple[object, ...]]
 
 
-def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str], max_limit: int = 100) -> str:
+def _validate_safe_join(node: exp.Join) -> None:
+    kind = node.kind.upper()
+    side = node.side.upper()
+    has_on = bool(node.args.get("on"))
+    has_using = bool(node.args.get("using"))
+    if (
+        node.method
+        or kind not in SAFE_JOIN_KINDS
+        or side not in SAFE_JOIN_SIDES
+        or (kind == "OUTER" and not side)
+        or isinstance(node.this, exp.Lateral)
+        or has_on == has_using
+    ):
+        raise ValueError("Nur explizite INNER-/OUTER-JOINs mit ON oder USING zulässig")
+
+
+def validate_readonly_sql(
+    sql: str,
+    *,
+    allowed_tables: frozenset[str],
+    max_limit: int = 100,
+    allow_joins: bool = False,
+) -> str:
+    allowed_nodes = NODES | {"join"} if allow_joins else NODES
     try:
         expressions = sqlglot.parse(sql, read="duckdb")
         if len(expressions) != 1 or not isinstance(
@@ -46,8 +81,10 @@ def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str], max_limit
         ):
             raise ValueError("Genau eine SELECT-Abfrage erforderlich")
         for node in query.walk():
-            if node.key not in NODES or node.args.get("recursive"):
+            if node.key not in allowed_nodes or node.args.get("recursive"):
                 raise ValueError(f"Unzulässiger SQL-Knoten: {node.key}")
+            if isinstance(node, exp.Join):
+                _validate_safe_join(node)
             if isinstance(node, exp.Identifier) and not re.fullmatch(
                 r"[A-Za-z_][A-Za-z0-9_]*", node.name
             ):
@@ -64,15 +101,17 @@ def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str], max_limit
                 isinstance(node.expression, exp.Literal) and node.expression.is_int
             ):
                 raise ValueError("Konstantes LIMIT erforderlich")
-        # Nur lokal aufgelöste CTE-Referenzen dürfen von der Gold-Liste abweichen.
-        sources = [
-            source
-            for scope in traverse_scope(query)
-            for _, source in scope.selected_sources.values()
-            if isinstance(source, exp.Table)
-        ]
+        # Nur lokal aufgelöste CTE-Referenzen dürfen von der Freigabeliste abweichen.
+        sources: list[exp.Table] = []
+        for scope in traverse_scope(query):
+            for _, source in scope.selected_sources.values():
+                if isinstance(source, exp.Table):
+                    sources.append(source)
+            for source in scope.sources.values():
+                if isinstance(source, exp.Table):
+                    sources.append(source)
         if not sources or any(t.name.lower() not in allowed_tables for t in sources):
-            raise ValueError("Gold-Tabelle erforderlich")
+            raise ValueError("Freigegebene Tabelle erforderlich")
         if max_limit < 1:
             raise ValueError("Ungültiges Limit")
         limit = query.args.get("limit")
@@ -83,8 +122,14 @@ def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str], max_limit
         raise ValueError("Ungültiges SQL") from exc
 
 
-def execute_readonly_duckdb(db_path: Path, sql: str) -> QueryResult:
-    safe = validate_readonly_sql(sql, allowed_tables=GOLD)
+def execute_readonly_duckdb(
+    db_path: Path,
+    sql: str,
+    *,
+    allowed_tables: frozenset[str] = GOLD,
+    allow_joins: bool = False,
+) -> QueryResult:
+    safe = validate_readonly_sql(sql, allowed_tables=allowed_tables, allow_joins=allow_joins)
     path = db_path.resolve(strict=True)
     # Größere Fensterfunktionen müssen auch bei schreibgeschütztem Gold auslagern.
     with (
@@ -102,9 +147,10 @@ def execute_readonly_duckdb(db_path: Path, sql: str) -> QueryResult:
             },
         ) as db,
     ):
-        # dbt-Views lesen Bronze und die Löschliste neben gold.duckdb.
-        db.execute("SET allowed_directories = ?", [[str(path.parent / "bronze") + "/"]])
-        db.execute("SET allowed_paths = ?", [[str(path.parent / "erased.json")]])
+        if allowed_tables <= GOLD:
+            # dbt-Views lesen Bronze und die Löschliste neben gold.duckdb.
+            db.execute("SET allowed_directories = ?", [[str(path.parent / "bronze") + "/"]])
+            db.execute("SET allowed_paths = ?", [[str(path.parent / "erased.json")]])
         db.execute("SET enable_external_access = false")
         db.execute("SET lock_configuration = true")
         cursor = db.execute(safe)
