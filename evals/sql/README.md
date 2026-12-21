@@ -161,3 +161,30 @@ uv run python evals/sql/compare_variants.py run --variant B --model MODEL --out 
 uv run python evals/sql/compare_variants.py run --variant C --model MODEL --corpus /pfad/doku.parquet --out /tmp/run-c.json
 uv run python evals/sql/compare_variants.py compare --runs /tmp/run-b.json /tmp/run-c.json
 ```
+
+### Laufzeitangaben richtig lesen
+
+**`Sek.` ist keine Gesamtlaufzeit.** Die Matrix summiert die in
+`run_question` gemessene Zeit der ersten Ausführung je Frage
+(Modellaufrufe und SQL-Verarbeitung einschließlich der Versuche).
+Wiederholungsläufe stehen separat. Preflight und Schemaaufbereitung
+liegen außerhalb dieser Messung. Bei C liegen auch die Indexinitialisierung
+und die Dokumentensuche vor dem Start der Uhr. Das Standardbudget von
+60 Sekunden gilt ab `run_question`, nicht für die gesamte Wartezeit.
+
+Für eine Entscheidung zwischen B und C zusätzlich messen (im aktuellen
+Runner noch nicht erfasst):
+
+| Messgröße | Messgrenze |
+| --- | --- |
+| Gesamtlaufzeit für B und C | Gleicher Start- und Endpunkt: vom Beginn des Preflights bis zum Ende des Laufs einschließlich Aufräumen und Schreiben des Ergebnisprotokolls. |
+| Indexstart bei C | Einmalig vom Beginn der Korpusprüfung bis zum einsatzbereiten Index. |
+| Dokumentensuche bei C | Zeit je Frage einmal erfassen; Wiederholungen verwenden dieselben Treffer. |
+
+Für den Vergleich denselben Datenstand, dieselben Fragen, dasselbe Modell,
+dieselben Budgets und denselben Wiederholungsplan verwenden. Festhalten,
+ob der Lauf kalt oder warm gestartet wurde. Teilläufe als solche markieren
+und ihre Gesamtlaufzeit nicht mit vollständigen Läufen vergleichen.
+`Sek.` und Gesamtlaufzeit getrennt ausweisen; die Komponenten nicht noch
+einmal zur Gesamtlaufzeit addieren. Ob C den Aufwand lohnt, anhand der
+Antwortqualität **und** der Gesamtlaufzeit beurteilen.
